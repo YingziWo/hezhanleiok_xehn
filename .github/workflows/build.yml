@@ -1,0 +1,33 @@
+name: Build Clean Binary
+
+on:
+  workflow_dispatch: # 允许在网页端手动点击运行
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+
+      - name: Tidy dependencies
+        run: go mod tidy
+
+      - name: Build Windows GUI (无黑框版)
+        run: go build -ldflags="-s -w -H windowsgui" -o xehn-clean-gui.exe .
+
+      - name: Build Windows CLI (命令行版)
+        run: go build -ldflags="-s -w" -o xehn-clean-cli.exe .
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: xehn-windows-clean
+          path: |
+            xehn-clean-gui.exe
+            xehn-clean-cli.exe
