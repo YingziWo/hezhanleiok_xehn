@@ -34,13 +34,13 @@ jobs:
       - name: Build Windows GUI (无黑框版)
         run: |
           $stamp = Get-Date -Format "yyyyMMdd-HHmm"
-          $ldflags = "-s -w -H windowsgui -X main.version=$env:APP_VERSION -X main.windowsGUIBuild=1 -X main.buildStamp=$stamp"
+          $ldflags = "-H windowsgui -X main.version=$env:APP_VERSION -X main.windowsGUIBuild=1 -X main.buildStamp=$stamp"
           go build -ldflags="$ldflags" -o xehn-clean-gui.exe .
 
       - name: Build Windows CLI (命令行版)
         run: |
           $stamp = Get-Date -Format "yyyyMMdd-HHmm"
-          $ldflags = "-s -w -X main.version=$env:APP_VERSION -X main.windowsGUIBuild=0 -X main.buildStamp=$stamp"
+          $ldflags = "-X main.version=$env:APP_VERSION -X main.windowsGUIBuild=0 -X main.buildStamp=$stamp"
           go build -ldflags="$ldflags" -o xehn-clean-cli.exe .
 
       - name: Upload Artifacts
