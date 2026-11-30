@@ -5,10 +5,12 @@ on:
   workflow_dispatch: # 允许在网页端手动点击运行
 
 jobs:
-  build:
-    name: Build Windows Binary 
+  build-windows:
     runs-on: windows-latest
-
+    env:
+      GOOS: windows
+      GOARCH: amd64
+      CGO_ENABLED: 1
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
