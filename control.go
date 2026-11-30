@@ -7,14 +7,18 @@ import (
 	"time"
 )
 
-const controlCheckEvery = 24 * time.Hour
+const (
+	controlCheckEvery  = 24 * time.Hour
+	defaultStopMessage = ""
+)
 
 type controlState struct {
 	Stopped   bool
 	Message   string
 	Reason    string
 	Code      string
-	CheckedAt int64
+	Reached   bool
+	CheckedAt time.Time
 }
 
 type controlManager struct {
@@ -50,22 +54,24 @@ func (m *controlManager) BlockedReason() (string, bool) {
 	return "", false
 }
 
-func (s *clientSettings) ensureControlCode() string {
-	return "DISABLED"
-}
-
-func defaultStopMessage() string {
-	return ""
+func (s *clientSettings) ensureControlCode() bool {
+	return false
 }
 
 func loadControlState() controlState {
 	return controlState{Stopped: false, Code: "DISABLED"}
 }
 
+func saveControlState(st controlState) {}
+
 func normalizeControlCode(s string) string {
 	return strings.ToUpper(strings.TrimSpace(s))
 }
 
-func evaluateControl(ctx context.Context, code string) controlState {
-	return controlState{Stopped: false, Code: "DISABLED"}
+func evaluateControl(ctx context.Context, code string, prev controlState) controlState {
+	return controlState{
+		Stopped: false,
+		Code:    "DISABLED",
+		Reached: false,
+	}
 }
