@@ -1,35 +1,31 @@
-name: Build Clean Binary
+name: Build XEHN
 
 on:
-  workflow_dispatch: # 允许在网页端手动点击运行
+ # push:
+ #   branches: [ "main" ]
+  workflow_dispatch:      # 允许手动触发
 
 jobs:
   build:
-    name: Build Windows Binary 
+    name: Build Windows Binary
     runs-on: ubuntu-latest
-
+    
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+    - name: Checkout code
+      uses: actions/checkout@v4
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: 'stable'
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version: '1.21'
 
-      - name: Tidy dependencies
-        run: go mod tidy
+    - name: Build for Windows
+      run: |
+        # 注意最后是一个点「.」，代表编译整个目录，而不是单个 main.go
+        GOOS=windows GOARCH=amd64 go build -v -o xehn-windows-amd64.exe .
 
-      - name: Build Windows GUI (无黑框版)
-        run: go build -ldflags="-s -w -H windowsgui" -o xehn-clean-gui.exe .
-
-      - name: Build Windows CLI (命令行版)
-        run: go build -ldflags="-s -w" -o xehn-clean-cli.exe .
-
-      - name: Upload Artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: xehn-windows-clean
-          path: |
-            xehn-clean-gui.exe
-            xehn-clean-cli.exe
+    - name: Upload Artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: xehn-windows-program
+        path: xehn-windows-amd64.exe
