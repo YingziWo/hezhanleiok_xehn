@@ -4,8 +4,10 @@ on:
   workflow_dispatch: # 允许在网页端手动点击运行
 
 jobs:
-  build-windows:
-    runs-on: windows-latest
+  build:
+    name: Build Windows Binary 
+    runs-on: ubuntu-latest
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
