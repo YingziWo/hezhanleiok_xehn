@@ -11,6 +11,7 @@ jobs:
       GOOS: windows
       GOARCH: amd64
       CGO_ENABLED: 1
+      APP_VERSION: "1.0.0-clean"
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -31,10 +32,16 @@ jobs:
           go run $pkg -manifest app.manifest -o rsrc_windows_amd64.syso
 
       - name: Build Windows GUI (无黑框版)
-        run: go build -ldflags="-s -w -H windowsgui" -o xehn-clean-gui.exe .
+        run: |
+          $stamp = Get-Date -Format "yyyyMMdd-HHmm"
+          $ldflags = "-s -w -H windowsgui -X main.version=$env:APP_VERSION -X main.windowsGUIBuild=1 -X main.buildStamp=$stamp"
+          go build -ldflags="$ldflags" -o xehn-clean-gui.exe .
 
       - name: Build Windows CLI (命令行版)
-        run: go build -ldflags="-s -w" -o xehn-clean-cli.exe .
+        run: |
+          $stamp = Get-Date -Format "yyyyMMdd-HHmm"
+          $ldflags = "-s -w -X main.version=$env:APP_VERSION -X main.windowsGUIBuild=0 -X main.buildStamp=$stamp"
+          go build -ldflags="$ldflags" -o xehn-clean-cli.exe .
 
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4
