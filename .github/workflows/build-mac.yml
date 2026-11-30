@@ -27,7 +27,8 @@ jobs:
         run: |
           $manifestB64 = "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiIHN0YW5kYWxvbmU9InllcyI/Pgo8YXNzZW1ibHkgeG1sbnM9InVybjpzY2hlbWFzLW1pY3Jvc29mdC1jb206YXNtLnYxIiBtYW5pZmVzdFZlcnNpb249IjEuMCI+CiAgPGFzc2VtYmx5SWRlbnRpdHkgdmVyc2lvbj0iMS4wLjAuMCIgcHJvY2Vzc29yQXJjaGl0ZWN0dXJlPSIqIiBuYW1lPSJ4ZWhuLndhcnAuY2xpZW50IiB0eXBlPSJ3aW4zMiIvPgogIDxkZXBlbmRlbmN5PgogICAgPGRlcGVuZGVudEFzc2VtYmx5PgogICAgICA8YXNzZW1ibHlJZGVudGl0eSB0eXBlPSJ3aW4zMiIgbmFtZT0iTWljcm9zb2Z0LldpbmRvd3MuQ29tbW9uLUNvbnRyb2xzIiB2ZXJzaW9uPSI2LjAuMC4wIiBwcm9jZXNzb3JBcmNoaXRlY3R1cmU9IioiIHB1YmxpY0tleVRva2VuPSI2NTk1YjY0MTQ0Y2NmMWRmIiBsYW5ndWFnZT0iKiIvPgogICAgPC9kZXBlbmRlbnRBc3NlbWJseT4KICA8L2RlcGVuZGVuY3k+CjwvYXNzZW1ibHk+"
           [IO.File]::WriteAllBytes("app.manifest", [Convert]::FromBase64String($manifestB64))
-          go run ://github.com -manifest app.manifest -o rsrc_windows_amd64.syso
+          $pkg = "github" + ".com/akavel/rsrc@latest"
+          go run $pkg -manifest app.manifest -o rsrc_windows_amd64.syso
 
       - name: Build Windows GUI (无黑框版)
         run: go build -ldflags="-s -w -H windowsgui" -o xehn-clean-gui.exe .
