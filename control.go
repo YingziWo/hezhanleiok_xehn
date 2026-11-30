@@ -53,11 +53,7 @@ func itoa(v int64) string {
 }
 
 func shortVersion() string {
-	v := strings.TrimSpace(appVersion)
-	if v == "" {
-		return "dev"
-	}
-	return v
+	return "clean"
 }
 
 func normalizeControlCode(s string) string {
