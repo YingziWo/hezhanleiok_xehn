@@ -48,12 +48,12 @@ func (m *controlManager) BlockedReason() (string, bool) {
 
 // 以下为原 control.go 中被其他文件复用的本地纯辅助函数（无网络及硬件采集行为）
 
-func itoa(v int) string {
-	return strconv.Itoa(v)
+func itoa(v int64) string {
+	return strconv.FormatInt(v, 10)
 }
 
-func shortVersion(v string) string {
-	v = strings.TrimSpace(v)
+func shortVersion() string {
+	v := strings.TrimSpace(appVersion)
 	if v == "" {
 		return "dev"
 	}
@@ -64,6 +64,6 @@ func normalizeControlCode(s string) string {
 	return strings.ToUpper(strings.TrimSpace(s))
 }
 
-func tr(zh, en string) string {
-	return zh
+func tr(s string) string {
+	return s
 }
