@@ -2,14 +2,19 @@ package main
 
 import (
 	"context"
-	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
+const controlCheckEvery = 24 * time.Hour
+
 type controlState struct {
-	Stopped bool
-	Reason  string
+	Stopped   bool
+	Message   string
+	Reason    string
+	Code      string
+	CheckedAt int64
 }
 
 type controlManager struct {
@@ -22,16 +27,15 @@ type controlManager struct {
 func newControlManager(onState func(controlState)) *controlManager {
 	return &controlManager{
 		code:    "DISABLED",
+		state:   controlState{Stopped: false, Code: "DISABLED"},
 		onState: onState,
 	}
 }
 
-func (m *controlManager) Start(ctx context.Context) {
-	// 已移除后台定时轮询逻辑
-}
+func (m *controlManager) Start(ctx context.Context) {}
 
 func (m *controlManager) CheckNow(ctx context.Context) controlState {
-	return controlState{Stopped: false}
+	return controlState{Stopped: false, Code: "DISABLED"}
 }
 
 func (m *controlManager) Code() string {
@@ -39,27 +43,29 @@ func (m *controlManager) Code() string {
 }
 
 func (m *controlManager) State() controlState {
-	return controlState{Stopped: false}
+	return controlState{Stopped: false, Code: "DISABLED"}
 }
 
 func (m *controlManager) BlockedReason() (string, bool) {
 	return "", false
 }
 
-// 以下为原 control.go 中被其他文件复用的本地纯辅助函数（无网络及硬件采集行为）
-
-func itoa(v int64) string {
-	return strconv.FormatInt(v, 10)
+func (s *clientSettings) ensureControlCode() string {
+	return "DISABLED"
 }
 
-func shortVersion() string {
-	return "clean"
+func defaultStopMessage() string {
+	return ""
+}
+
+func loadControlState() controlState {
+	return controlState{Stopped: false, Code: "DISABLED"}
 }
 
 func normalizeControlCode(s string) string {
 	return strings.ToUpper(strings.TrimSpace(s))
 }
 
-func tr(s string) string {
-	return s
+func evaluateControl(ctx context.Context, code string) controlState {
+	return controlState{Stopped: false, Code: "DISABLED"}
 }
