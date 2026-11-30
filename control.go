@@ -62,7 +62,9 @@ func loadControlState() controlState {
 	return controlState{Stopped: false, Code: "DISABLED"}
 }
 
-func saveControlState(st controlState) {}
+func saveControlState(st controlState) error {
+	return nil
+}
 
 func normalizeControlCode(s string) string {
 	return strings.ToUpper(strings.TrimSpace(s))
