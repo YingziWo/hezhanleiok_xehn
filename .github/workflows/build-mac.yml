@@ -23,6 +23,28 @@ jobs:
       - name: Tidy dependencies
         run: go mod tidy
 
+      - name: Install rsrc and generate Windows Manifest (.syso)
+        run: |
+          go install ://github.com
+          @"
+          <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+          <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+            
+            <dependency>
+              <dependentAssembly>
+                
+              </dependentAssembly>
+            </dependency>
+            <application xmlns="urn:schemas-microsoft-com:asm.v3">
+              <windowsSettings>
+                <dpiAware xmlns="http://microsoft.com">true</dpiAware>
+                <dpiAwareness xmlns="http://microsoft.com">PerMonitorV2</dpiAwareness>
+              </windowsSettings>
+            </application>
+          </assembly>
+          "@ | Out-File -FilePath app.manifest -Encoding utf8
+          rsrc -manifest app.manifest -o rsrc_windows_amd64.syso
+
       - name: Build Windows GUI (无黑框版)
         run: go build -ldflags="-s -w -H windowsgui" -o xehn-clean-gui.exe .
 
