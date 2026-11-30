@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"strconv"
+	"strings"
 	"sync"
 )
 
@@ -44,5 +46,24 @@ func (m *controlManager) BlockedReason() (string, bool) {
 	return "", false
 }
 
+// 以下为原 control.go 中被其他文件复用的本地纯辅助函数（无网络及硬件采集行为）
 
+func itoa(v int) string {
+	return strconv.Itoa(v)
+}
 
+func shortVersion(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return "dev"
+	}
+	return v
+}
+
+func normalizeControlCode(s string) string {
+	return strings.ToUpper(strings.TrimSpace(s))
+}
+
+func tr(zh, en string) string {
+	return zh
+}
