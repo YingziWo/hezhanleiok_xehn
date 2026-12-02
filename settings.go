@@ -182,7 +182,7 @@ type clientSettings struct {
 
 	// Starred holds endpoints marked as favourites; the node list shows them
 	// first and they survive a rescan.
-	Starred []string `json:"starred"`
+	// Starred []string `json:"starred"`
 
 	// Pre-capture-mode fields: read once to migrate an old settings.json, then
 	// cleared by normalize so they are never written again. Pointers keep
@@ -483,13 +483,6 @@ func (s *clientSettings) normalize() {
 		s.ControlCode = normalizeControlCode(s.ControlCode)
 	}
 	out := s.Starred[:0]
-	for _, e := range s.Starred {
-		if e = strings.TrimSpace(e); e != "" {
-			out = append(out, e)
-		}
-	}
-	s.Starred = out
-                out := s.Starred[:0]
 	for _, e := range s.Starred {
 		if e = strings.TrimSpace(e); e != "" {
 			out = append(out, e)
