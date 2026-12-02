@@ -190,6 +190,16 @@ type clientSettings struct {
 	Tun         *bool `json:"tun,omitempty"`
 	SystemProxy *bool `json:"system_proxy,omitempty"`
 	IPv6        *bool `json:"ipv6,omitempty"`
+
+	// Starred holds endpoints marked as favourites; the node list shows them
+	// first and they survive a rescan.
+	Starred []string `json:"starred"`
+
+	// StartupNoticeCount 记录启动提示框的触发计数器（0~9，满10归零）
+	StartupNoticeCount int `json:"startup_notice_count"`
+
+
+
 }
 
 const settingsName = "settings.json"
@@ -479,6 +489,18 @@ func (s *clientSettings) normalize() {
 		}
 	}
 	s.Starred = out
+                out := s.Starred[:0]
+	for _, e := range s.Starred {
+		if e = strings.TrimSpace(e); e != "" {
+			out = append(out, e)
+		}
+	}
+	s.Starred = out
+
+	if s.StartupNoticeCount < 0 || s.StartupNoticeCount >= 10 {
+		s.StartupNoticeCount = 0
+	}
+
 }
 
 // domainDirectList / domainProxyList are the two domain suffix lists.
