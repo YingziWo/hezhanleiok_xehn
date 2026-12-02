@@ -899,6 +899,8 @@ func runHelperDaemon(port int, token string, parentPID int) int {
 		for {
 			time.Sleep(2 * time.Second)
 			if !processAlive(parentPID) {
+				// 父进程退出时，调用看门狗最后手段清空系统代理（含 WinINet 刷新与 PAC 清理）
+				_ = ClearSystemProxy()
 				os.Exit(0)
 			}
 		}
