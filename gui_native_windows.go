@@ -647,6 +647,12 @@ func runNativeGUI(ctx context.Context, _ options) error {
 	// times out until they find Windows' proxy settings. Clearing is idempotent
 	// and only touches the proxy when it names our port.
 	clearProxyIfOurs(u.m.set.MixedPort, core.DefaultMixedPort)
+    // 新增：若普通权限未清除掉，趁提权守护进程还未退出，立即通知其清除
+	for _, p := range []int{u.m.set.MixedPort, core.DefaultMixedPort} {
+		if p > 0 && core.SystemProxyEnabledAt(p) {
+			_ = core.RestoreSystemProxyElevated(&core.ProxySnapshot{})
+			break
+		}
 	// Hand health ownership back: this window's claim must not outlive it, or
 	// every other process would keep standing aside for an owner that left.
 	releaseHealthOwner(os.Getpid())
