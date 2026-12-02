@@ -653,6 +653,7 @@ func runNativeGUI(ctx context.Context, _ options) error {
 			_ = core.RestoreSystemProxyElevated(&core.ProxySnapshot{})
 			break
 		}
+	}
 	// Hand health ownership back: this window's claim must not outlive it, or
 	// every other process would keep standing aside for an owner that left.
 	releaseHealthOwner(os.Getpid())
