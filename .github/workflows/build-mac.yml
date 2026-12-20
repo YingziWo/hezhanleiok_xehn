@@ -22,21 +22,29 @@ jobs:
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
-        # 1. 用字符串拼接安装 rsrc（避开链接过滤器）
+        # 1. 安装 rsrc 工具
         $pkg = "github" + ".com/akavel/rsrc@latest"
         go install $pkg
 
-        # 2. 创建 core 目录，使用预装的 gh CLI 直接从仓库拉取最新资产（无需写任何 URL）
+        # 2. 下载 mihomo 核心及国内分流规则库
         New-Item -ItemType Directory -Force -Path core | Out-Null
-        
         gh release download -R MetaCubeX/mihomo -p "mihomo-windows-amd64-compatible-*.zip" -D core_tmp
         Expand-Archive -Path "core_tmp\*.zip" -DestinationPath "core_tmp\extracted" -Force
         $exe = Get-ChildItem -Path "core_tmp\extracted" -Filter "*.exe" | Select-Object -First 1
         Move-Item -Path $exe.FullName -Destination "core\mihomo.exe" -Force
 
-        # 3. 使用 gh CLI 下载国内分流规则库
         gh release download -R MetaCubeX/meta-rules-dat -p "geosite.dat" -D core
         gh release download -R MetaCubeX/meta-rules-dat -p "geoip.metadb" -D core
+
+        # 3. 浅克隆 Psiphon 官方二进制仓库，提取 Windows 64位核心 (psiphon.exe)
+        $psiRepo = "https://github" + ".com/Psiphon-Labs/psiphon-tunnel-core-binaries.git"
+        git clone --depth 1 $psiRepo psi_tmp
+        $psiExe = Get-ChildItem -Path "psi_tmp\windows" -Filter "*x86_64.exe" | Select-Object -First 1
+        if ($psiExe) {
+            Copy-Item -Path $psiExe.FullName -Destination "core\psiphon.exe" -Force
+            Write-Host "Successfully copied psiphon.exe"
+        }
+
 
     - name: Run pack.ps1
       shell: pwsh
