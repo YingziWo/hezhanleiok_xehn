@@ -36,14 +36,26 @@ jobs:
         gh release download -R MetaCubeX/meta-rules-dat -p "geosite.dat" -D core
         gh release download -R MetaCubeX/meta-rules-dat -p "geoip.metadb" -D core
 
-        # 3. 浅克隆 Psiphon 官方二进制仓库，提取 Windows 64位核心 (psiphon.exe)
+        # 3. 克隆 Psiphon 官方二进制仓库并拉取 LFS 实体文件
         $psiRepo = "https://github" + ".com/Psiphon-Labs/psiphon-tunnel-core-binaries.git"
         git clone --depth 1 $psiRepo psi_tmp
-        $psiExe = Get-ChildItem -Path "psi_tmp\windows" -Filter "*x86_64.exe" | Select-Object -First 1
+        Push-Location psi_tmp
+        git lfs install
+        git lfs pull --include="windows/*"
+        Pop-Location
+
+        # 查找 windows 目录下的 64 位 exe（兼容不同命名并校验大小 > 1MB）
+        $psiExe = Get-ChildItem -Path "psi_tmp\windows" -Filter "*.exe" | Where-Object {
+            $_.Name -notmatch "386|x86\.exe|arm" -and $_.Length -gt 1MB
+        } | Select-Object -First 1
+
         if ($psiExe) {
             Copy-Item -Path $psiExe.FullName -Destination "core\psiphon.exe" -Force
-            Write-Host "Successfully copied psiphon.exe"
+            Write-Host "Successfully copied $($psiExe.Name) -> core\psiphon.exe ($([math]::Round((Get-Item 'core\psiphon.exe').Length/1MB,1)) MB)"
+        } else {
+            throw "Failed to find valid 64-bit psiphon.exe in psi_tmp\windows!"
         }
+
 
 
     - name: Run pack.ps1
