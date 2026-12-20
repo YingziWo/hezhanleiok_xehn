@@ -17,12 +17,12 @@ jobs:
       with:
         go-version-file: go.mod
 
-    - name: Prepare core binaries & rsrc
+    - name: Prepare all cores & configs
       shell: pwsh
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
-        # 1. 安装 rsrc 工具
+        # 1. 安装 rsrc 工具（嵌入图标与视觉样式清单）
         $pkg = "github" + ".com/akavel/rsrc@latest"
         go install $pkg
 
@@ -36,7 +36,7 @@ jobs:
         gh release download -R MetaCubeX/meta-rules-dat -p "geosite.dat" -D core
         gh release download -R MetaCubeX/meta-rules-dat -p "geoip.metadb" -D core
 
-        # 3. 克隆 Psiphon 官方二进制仓库并拉取 LFS 实体文件
+        # 3. 克隆 Psiphon 官方二进制仓库并拉取 LFS 实体文件 (psiphon.exe)
         $psiRepo = "https://github" + ".com/Psiphon-Labs/psiphon-tunnel-core-binaries.git"
         git clone --depth 1 $psiRepo psi_tmp
         Push-Location psi_tmp
@@ -44,19 +44,53 @@ jobs:
         git lfs pull --include="windows/*"
         Pop-Location
 
-        # 查找 windows 目录下的 64 位 exe（兼容不同命名并校验大小 > 1MB）
         $psiExe = Get-ChildItem -Path "psi_tmp\windows" -Filter "*.exe" | Where-Object {
             $_.Name -notmatch "386|x86\.exe|arm" -and $_.Length -gt 1MB
         } | Select-Object -First 1
 
         if ($psiExe) {
             Copy-Item -Path $psiExe.FullName -Destination "core\psiphon.exe" -Force
-            Write-Host "Successfully copied $($psiExe.Name) -> core\psiphon.exe ($([math]::Round((Get-Item 'core\psiphon.exe').Length/1MB,1)) MB)"
+            Write-Host "Bundled psiphon.exe ($([math]::Round((Get-Item 'core\psiphon.exe').Length/1MB,1)) MB)"
         } else {
-            throw "Failed to find valid 64-bit psiphon.exe in psi_tmp\windows!"
+            throw "Failed to find valid 64-bit psiphon.exe!"
         }
 
+        # 4. 全自动获取官方 client.config（零人工干预）
+        # 优先尝试从原作者仓库的 Release 包中提取原装 client.config 和 server_list.dat
+        try {
+            gh release download -R hezhanleiok/xehn -p "*.zip" -D orig_tmp
+            if (Test-Path "orig_tmp\*.zip") {
+                Expand-Archive -Path "orig_tmp\*.zip" -DestinationPath "orig_tmp\extracted" -Force
+                $cfg = Get-ChildItem -Path "orig_tmp\extracted" -Recurse -Filter "client.config" | Select-Object -First 1
+                if ($cfg) {
+                    Copy-Item -Path $cfg.FullName -Destination "core\client.config" -Force
+                    Write-Host "Extracted client.config from original release"
+                }
+                $srv = Get-ChildItem -Path "orig_tmp\extracted" -Recurse -Filter "server_list.dat" | Select-Object -First 1
+                if ($srv) {
+                    Copy-Item -Path $srv.FullName -Destination "core\server_list.dat" -Force
+                    Write-Host "Extracted server_list.dat from original release"
+                }
+            }
+        } catch {
+            Write-Host "Original release not found, switching to sparse-checkout fallback..."
+        }
 
+        # 兜底方案：使用 git sparse-checkout 仅拉取赛风官方客户端仓库里的单个配置文件（秒级完成，不下载多余源码）
+        if (-not (Test-Path "core\client.config")) {
+            $androidRepo = "https://github" + ".com/Psiphon-Labs/psiphon-android.git"
+            git clone --depth 1 --filter=blob:none --sparse $androidRepo psi_cfg_tmp
+            Push-Location psi_cfg_tmp
+            git sparse-checkout set app/src/main/res/raw
+            Pop-Location
+            $rawCfg = Get-ChildItem -Path "psi_cfg_tmp" -Recurse -Filter "psiphon_config" | Select-Object -First 1
+            if ($rawCfg) {
+                Copy-Item -Path $rawCfg.FullName -Destination "core\client.config" -Force
+                Write-Host "Fetched official client.config via sparse-checkout"
+            } else {
+                throw "Failed to obtain official client.config!"
+            }
+        }
 
     - name: Run pack.ps1
       shell: pwsh
@@ -69,4 +103,3 @@ jobs:
       with:
         name: xehn-windows-portable
         path: dist/XEHN.*.zip
-
