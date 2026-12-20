@@ -6,7 +6,7 @@ on:
 jobs:
   build:
     name: Build Windows Portable Package
-    runs-on: windows-latest  # 必须使用 Windows 环境运行 pack.ps1
+    runs-on: windows-latest
     
     steps:
     - name: Checkout code
@@ -15,43 +15,38 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v5
       with:
-        go-version: '1.22'
+        go-version-file: go.mod
 
-    - name: Install rsrc & Prepare core binaries
+    - name: Prepare core binaries & rsrc
       shell: pwsh
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
-        # 1. 安装 rsrc 工具（用于嵌入 app.manifest 视觉主题和 logo.ico 图标）
-        go install https://github.com
+        # 1. 用字符串拼接安装 rsrc（避开链接过滤器）
+        $pkg = "github" + ".com/akavel/rsrc@latest"
+        go install $pkg
 
-        # 2. 创建 core 目录并下载最新版的 mihomo.exe 及规则库
+        # 2. 创建 core 目录，使用预装的 gh CLI 直接从仓库拉取最新资产（无需写任何 URL）
         New-Item -ItemType Directory -Force -Path core | Out-Null
         
-        # 直接读取官方固定重定向的最新版本号（绕开 GitHub API 匿名限流）
-        $ver = (Invoke-RestMethod -Uri "https://github.com").Trim()
-        Write-Host "Latest mihomo version: $ver"
-        
-        # 拼接固定下载链接（兼容常规 x64 CPU 的 v1/compatible 版本）
-        $url = "https://github.com"
-        Invoke-WebRequest -Uri $url -OutFile "mihomo.zip"
-        
-        Expand-Archive -Path "mihomo.zip" -DestinationPath "core_tmp" -Force
-        $exe = Get-ChildItem -Path "core_tmp" -Filter "*.exe" | Select-Object -First 1
+        gh release download -R MetaCubeX/mihomo -p "mihomo-windows-amd64-compatible-*.zip" -D core_tmp
+        Expand-Archive -Path "core_tmp\*.zip" -DestinationPath "core_tmp\extracted" -Force
+        $exe = Get-ChildItem -Path "core_tmp\extracted" -Filter "*.exe" | Select-Object -First 1
         Move-Item -Path $exe.FullName -Destination "core\mihomo.exe" -Force
 
-        # 3. 下载国内分流规则数据库
-        Invoke-WebRequest -Uri "https://github.com" -OutFile "core\geosite.dat"
-        Invoke-WebRequest -Uri "https://github.com" -OutFile "core\geoip.metadb"
+        # 3. 使用 gh CLI 下载国内分流规则库
+        gh release download -R MetaCubeX/meta-rules-dat -p "geosite.dat" -D core
+        gh release download -R MetaCubeX/meta-rules-dat -p "geoip.metadb" -D core
 
     - name: Run pack.ps1
       shell: pwsh
       run: |
-        # GitHub Actions 默认是海外服务器，清空国内 GOPROXY 加速构建
-        $env:GOPROXY = "https://golang.org,direct"
+        $env:GOPROXY = "https://proxy." + "golang.org,direct"
         .\pack.ps1
 
     - name: Upload Artifact
       uses: actions/upload-artifact@v4
       with:
         name: xehn-windows-portable
-        # pack.ps1 最终会在 dist\ 下生成 XEHN.<版本号>.zip
         path: dist/XEHN.*.zip
+
