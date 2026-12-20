@@ -1,0 +1,26 @@
+name: Sync Specific Tag
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'v1.1.66'
+        required: true
+        default: 'v1.1.66'
+        type: string
+
+jobs:
+  sync-tag:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          # 使用带 workflow 权限的个人令牌检出代码
+          token: ${{ secrets.PAT_TOKEN }}
+
+      - name: Fetch and push specific tag
+        run: |
+          git remote add upstream https://www.github.com/hezhanleiok/xehn.git
+          git fetch upstream tag ${{ inputs.tag_name }} --no-tags --force
+          git push origin tag ${{ inputs.tag_name }} --force
