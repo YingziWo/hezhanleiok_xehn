@@ -23,18 +23,22 @@ jobs:
         # 1. 安装 rsrc 工具（用于嵌入 app.manifest 视觉主题和 logo.ico 图标）
         go install https://github.com
 
-        # 2. 创建 core 目录并下载最新版的 mihomo.exe 及规则库（满足 pack.ps1 的强制校验）
+        # 2. 创建 core 目录并下载最新版的 mihomo.exe 及规则库
         New-Item -ItemType Directory -Force -Path core | Out-Null
         
-        # 获取最新 mihomo Windows amd64 版本
-        $release = Invoke-RestMethod -Uri "https://github.com"
-        $asset = $release.assets | Where-Object { $_.name -like "mihomo-windows-amd64-v1-*.zip" -or $_.name -like "mihomo-windows-amd64-*.zip" } | Select-Object -First 1
-        Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "mihomo.zip"
+        # 直接读取官方固定重定向的最新版本号（绕开 GitHub API 匿名限流）
+        $ver = (Invoke-RestMethod -Uri "https://github.com").Trim()
+        Write-Host "Latest mihomo version: $ver"
+        
+        # 拼接固定下载链接（兼容常规 x64 CPU 的 v1/compatible 版本）
+        $url = "https://github.com"
+        Invoke-WebRequest -Uri $url -OutFile "mihomo.zip"
+        
         Expand-Archive -Path "mihomo.zip" -DestinationPath "core_tmp" -Force
         $exe = Get-ChildItem -Path "core_tmp" -Filter "*.exe" | Select-Object -First 1
         Move-Item -Path $exe.FullName -Destination "core\mihomo.exe" -Force
 
-        # 下载国内分流规则数据库（可选，但加上后开箱即用，不报错）
+        # 3. 下载国内分流规则数据库
         Invoke-WebRequest -Uri "https://github.com" -OutFile "core\geosite.dat"
         Invoke-WebRequest -Uri "https://github.com" -OutFile "core\geoip.metadb"
 
