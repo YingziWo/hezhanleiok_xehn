@@ -3,6 +3,12 @@ name: Update VPNPool Nodes
 on:
   schedule:
     - cron: '*/30 * * * *'
+    
+  push:
+    branches: [main]
+    paths:
+      - "tools/vpnpool/**"
+      - ".github/workflows/update-vpnpool.yml"
   workflow_dispatch:
 
 permissions:
