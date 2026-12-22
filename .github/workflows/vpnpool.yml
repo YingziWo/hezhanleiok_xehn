@@ -68,11 +68,11 @@ jobs:
           PY
 
       - name: Publish to the pool branch
-        env:
-          GIT_AUTHOR_NAME: xehn-pool
-          GIT_AUTHOR_EMAIL: pool@xehn.invalid
-          GIT_COMMITTER_NAME: xehn-pool
-          GIT_COMMITTER_EMAIL: pool@xehn.invalid
+        #env:
+        #  GIT_AUTHOR_NAME: xehn-pool
+        #  GIT_AUTHOR_EMAIL: pool@xehn.invalid
+        #  GIT_COMMITTER_NAME: xehn-pool
+        #  GIT_COMMITTER_EMAIL: pool@xehn.invalid
         run: |
           set -euo pipefail
           # Build a commit that contains nothing but nodes.json and push it as
@@ -89,6 +89,6 @@ jobs:
           # snapshot from minutes earlier even when the branch had moved on.
           # The client reads ghproxy first for exactly that reason, so this is
           # best effort — a failed purge must not fail the run.
-          curl -sS --max-time 20 \
-            "https://purge.jsdelivr.net/gh/hezhanleiok/xehn@pool/nodes.json" \
-            || echo "purge failed, ghproxy still serves the fresh copy"
+          ##curl -sS --max-time 20 \
+          ##  "https://purge.jsdelivr.net/gh/hezhanleiok/xehn@pool/nodes.json" \
+          ##  || echo "purge failed, ghproxy still serves the fresh copy"
