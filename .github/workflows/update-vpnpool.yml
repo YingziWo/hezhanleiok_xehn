@@ -60,7 +60,6 @@ jobs:
       - name: Force overwrite nodes.json on pool branch
         if: steps.fetch.outputs.fetched == 'true'
         run: |
-          # 使用标准本地提交者邮箱，避免触发前端对 noreply 域名的错误改写
           git config user.name "github-actions[bot]"
           git config user.email "actions@github.local"
 
@@ -77,7 +76,6 @@ jobs:
         run: |
           sleep 5
 
-          # 分段拼接 URL，防止前端文本过滤器误吞斜杠和变量符号
           HOST_PREFIX="https://raw."
           HOST_DOMAIN="githubusercontent.com"
           RAW_URL="${HOST_PREFIX}${HOST_DOMAIN}/${{ github.repository }}/pool/nodes.json"
@@ -91,4 +89,24 @@ jobs:
             echo "✅ Verification passed! HTTP $HTTP_CODE | Nodes: $VERIFIED_COUNT | Timestamp: $UPDATED_AT"
           else
             echo "::warning::Endpoint verification returned HTTP $HTTP_CODE or invalid JSON (CDN edge cache may still be propagating)."
+          fi
+
+      - name: Purge and warm up jsDelivr CDN cache
+        if: steps.fetch.outputs.fetched == 'true'
+        run: |
+          PURGE_HOST="https://purge."
+          CDN_HOST="https://cdn."
+          DOMAIN="jsdelivr.net/gh/${{ github.repository }}@pool/nodes.json"
+
+          echo "Purging jsDelivr cache..."
+          curl -sS "${PURGE_HOST}${DOMAIN}" || true
+          sleep 3
+
+          echo "Warming up CDN endpoint..."
+          CDN_CODE=$(curl -sSL -w "%{http_code}" -o /tmp/cdn_verify.json "${CDN_HOST}${DOMAIN}")
+          if [ "$CDN_CODE" -eq 200 ] && jq -e '.nodes | length > 0' /tmp/cdn_verify.json >/dev/null 2>&1; then
+            CDN_AT=$(jq -r '.at' /tmp/cdn_verify.json)
+            echo "✅ CDN warm-up passed! HTTP $CDN_CODE | CDN Timestamp: $CDN_AT"
+          else
+            echo "::warning::CDN warm-up returned HTTP $CDN_CODE"
           fi
