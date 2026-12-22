@@ -2,7 +2,6 @@ name: Update VPNPool Nodes
 
 on:
   #schedule:
-    # 每 30 分钟执行一次（UTC 时间）
   #  - cron: '*/30 * * * *'
   workflow_dispatch:
 
@@ -33,7 +32,6 @@ jobs:
           for ((i=1; i<=MAX_RETRIES; i++)); do
             echo "Attempt $i of $MAX_RETRIES: fetching VPN Gate nodes..."
             if go run tools/vpnpool/main.go -out /tmp/nodes.json; then
-              # 校验文件非空且包含至少 1 个有效节点
               if [ -s /tmp/nodes.json ] && jq -e '.nodes | length > 0' /tmp/nodes.json >/dev/null 2>&1; then
                 NODE_COUNT=$(jq '.nodes | length' /tmp/nodes.json)
                 echo "Successfully fetched valid nodes.json ($NODE_COUNT nodes)."
@@ -55,7 +53,6 @@ jobs:
           if [ "$SUCCESS" == "true" ]; then
             echo "fetched=true" >> "$GITHUB_OUTPUT"
           else
-            # 全部失败时输出警告，标记为 false 并正常退出（exit 0），避免触发失败邮件通知
             echo "::warning::All $MAX_RETRIES attempts failed. Retaining previous nodes.json on pool branch without email alert."
             echo "fetched=false" >> "$GITHUB_OUTPUT"
           fi
@@ -63,10 +60,10 @@ jobs:
       - name: Force overwrite nodes.json on pool branch
         if: steps.fetch.outputs.fetched == 'true'
         run: |
+          # 使用标准本地提交者邮箱，避免触发前端对 noreply 域名的错误改写
           git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@https://github.com"
+          git config user.email "actions@github.local"
 
-          # 基于干净孤立分支覆盖推送，保持单一最新提交，杜绝历史体积膨胀
           git checkout --orphan pool
           git rm -rf . || true
 
@@ -78,13 +75,14 @@ jobs:
       - name: Verify published nodes.json endpoint
         if: steps.fetch.outputs.fetched == 'true'
         run: |
-          # 稍作等待以便 GitHub 边缘节点刷新缓存
           sleep 5
 
-          RAW_URL="https://githubusercontent.com{{ github.repository }}/pool/nodes.json"
+          # 分段拼接 URL，防止前端文本过滤器误吞斜杠和变量符号
+          HOST_PREFIX="https://raw."
+          HOST_DOMAIN="githubusercontent.com"
+          RAW_URL="${HOST_PREFIX}${HOST_DOMAIN}/${{ github.repository }}/pool/nodes.json"
           echo "Verifying endpoint: $RAW_URL"
 
-          # 带重试的端点可达性与 JSON 完整性校验
           HTTP_CODE=$(curl -sSL -w "%{http_code}" -o /tmp/verify.json --retry 3 --retry-delay 5 "$RAW_URL")
 
           if [ "$HTTP_CODE" -eq 200 ] && jq -e '.nodes | length > 0' /tmp/verify.json >/dev/null 2>&1; then
