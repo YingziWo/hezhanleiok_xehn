@@ -182,11 +182,18 @@ type options struct {
 	// does. The connect path uses it to notice a TUN adapter that mihomo
 	// refused to create but did not die over. Never a flag.
 	coreTap func(string)
+	// tunMonitor 由 GUI 连接任务创建并通过 coreTap 更新，startAndVerify 在返回
+	// 成功状态前读取它，避免只有日志知道 TUN 创建失败而界面仍显示已连接。
+	tunMonitor *tunLaunchMonitor
 
 	// outerAutoPicked records that a chained connect picked the outer
 	// endpoint itself (as opposed to a -through the user asked for), so the
 	// fresh-scan retry knows it may re-pick it. Never a flag.
 	outerAutoPicked bool
+	// sessionProto 保存用户最初选择的协议名（包括 wwarp/masque-mm）。链式
+	// 连接会把 opts.proto 改写为承运协议，健康修复也必须靠它恢复真实拓扑；
+	// 递归重扫时继续保留，不能把用户协议误记成外层 wg/awg/masque。
+	sessionProto string
 }
 
 // ipFamily resolves the tunnel's address family. The CLI's -6 has always meant
