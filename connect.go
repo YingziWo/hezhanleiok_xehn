@@ -247,7 +247,11 @@ func runConnectCmd(ctx context.Context, opts options) error {
 }
 
 func runConnectInner(ctx context.Context, opts options) error {
-	chainUserProto = ""
+	// 递归重扫会把 opts.proto 改成承运协议；sessionProto 只在首次进入时
+	// 从用户选择写入，之后跨递归保留，确保状态与日志仍记录真实会话类型。
+	if opts.sessionProto == "" {
+		opts.sessionProto = opts.proto
+	}
 	// Only a user-initiated connect applies the downlink floor. A health
 	// repair calls startAndVerify directly and must never refuse a working
 	// tunnel just because the network is slow at that moment.
@@ -320,19 +324,14 @@ func runConnectInner(ctx context.Context, opts options) error {
 		return fmt.Errorf("account: %w", err)
 	}
 
-	// The user-facing protocol name every stage log below is stamped with.
-	userProto := opts.proto
+	// 后续阶段日志始终使用用户最初选择的协议名。
+	userProto := opts.sessionProto
 	// MASQUE H3 ports on the same Anycast IP show identical ping while per-port
 	// QoS differs by an order of magnitude; auto-enable speed ranking unless the
 	// environment explicitly forced ping-only selection.
 	if userProto == protoMASQUE && opts.through == "" && !strings.EqualFold(strings.TrimSpace(os.Getenv("WARP_ENDPOINT_RANK")), rankPing) {
 		opts.endpointRank = rankSpeed
 	}
-	// Chained connects render as their carrier (wwarp → wg/awg, masque-mm →
-	// masque), so the state file must be told which name to record; otherwise a
-	// MASQUE-in-MASQUE session would be saved as plain MASQUE H3 and come back
-	// as one tunnel instead of two.
-	chainUserProto = userProto
 	label := protoLabel(userProto)
 	stageMsg(fmt.Sprintf("[%s] 开始连接…", label))
 	// The user is waiting on this connect and needs one endpoint, so stop the
@@ -342,67 +341,10 @@ func runConnectInner(ctx context.Context, opts options) error {
 		opts.earlyStop = connectEarlyStop
 	}
 
-	// MASQUE in MASQUE (H3 in H3) is the masque twin of WARP-in-WARP: the inner
-	// CONNECT-IP tunnel is dialled from inside the outer one, so Cloudflare
-	// sees the outer edge and the inner tunnel is handed a second exit. Like
-	// wwarp it is normalised into the engine's chain form — opts.proto becomes
-	// the inner run (masque), opts.through the outer endpoint — and the render
-	// emits two masque outbounds with dialer-proxy.
-	if opts.proto == protoMASQUEMASQUE {
-		opts.outerProto = protoMASQUE
-		opts.innerProto = protoMASQUE
-		if opts.through == "" {
-			stageMsg(fmt.Sprintf("[%s] 选择外层端点…", label))
-			endpoint, err := pickOuterEndpoint(ctx, opts)
-			if err != nil {
-				return err
-			}
-			opts.through = endpoint
-			opts.outerAutoPicked = true
-			stageMsg(fmt.Sprintf("[%s] 外层端点 %s", label, endpoint))
-		}
-		// One outer netstack, one worker: parallel inner dials would all share
-		// the single outer QUIC connection.
-		if opts.tunnelParallel == defaultTunnelJobs {
-			opts.tunnelParallel = nestedTunnelJobs
-		}
-		opts.proto = protoMASQUE
-	}
-
-	// WARP-in-WARP is one of the five first-class protocols but not a wire
-	// protocol: normalise it into the engine's chain form — proto = outer
-	// carrier, innerProto = inner tunnel, through = outer endpoint — before
-	// anything below looks at opts.
-	if opts.proto == protoWWarp {
-		if opts.outerProto == "" {
-			opts.outerProto = protoWG
-		}
-		for _, p := range []string{opts.outerProto, opts.innerProto} {
-			if p != protoWG && p != protoAWG {
-				return fmt.Errorf("WARP-in-WARP 的外层/内层协议必须是 wg 或 awg，不是 %q", p)
-			}
-		}
-		if opts.through == "" {
-			stageMsg(fmt.Sprintf("[%s] 选择外层端点…", label))
-			if _, ok := cachedScanFor(opts.outerProto, scanFamilyV6()); !ok {
-				stageMsg(fmt.Sprintf("[%s] 外层端点无缓存，先扫描外层（约 1-2 分钟）…", label))
-			}
-			endpoint, err := pickOuterEndpoint(ctx, opts)
-			if err != nil {
-				return err
-			}
-			opts.through = endpoint
-			opts.outerAutoPicked = true
-			stageMsg(fmt.Sprintf("[%s] 外层端点 %s", label, endpoint))
-		}
-		// One outer netstack, one worker: parallel inner tunnels tear it down
-		// (the same nestedTunnelJobs applyNestedJobs enforces for -through).
-		// Lowered only after the outer endpoint is picked, so the outer's own
-		// scan above still runs at full parallelism.
-		if opts.tunnelParallel == defaultTunnelJobs {
-			opts.tunnelParallel = nestedTunnelJobs
-		}
-		opts.proto = opts.outerProto
+	// 首次连接与健康修复共用同一套拓扑解析：GOOL 保留外层/内层 wg/awg
+	// 配对，MASQUE in MASQUE 固定两层 masque；解析后 opts.proto 才是承运协议。
+	if err := resolveChainOptions(ctx, &opts, label); err != nil {
+		return err
 	}
 
 	// A cold cache means the scan step registers a WARP account and sweeps
@@ -419,30 +361,10 @@ func runConnectInner(ctx context.Context, opts options) error {
 		return fmt.Errorf("scan failed: %w", err)
 	}
 
-	// A chained scan dials the outer tunnel in-process; a warm cache does
-	// not, and the mihomo render still needs the outer's identity (endpoint,
-	// protocol, account keys — never its netstack). Rebuild the lightweight
-	// half so a cached chain connect renders the same two-proxy config a
-	// fresh one does.
-	if opts.through != "" && outer == nil {
-		endpoint, err := parseEndpointSpec("-through", opts.through)
-		if err != nil {
-			return err
-		}
-		outerRun, err := parseProto(opts.proto)
-		if err != nil {
-			return err
-		}
-		// A masque outer is authenticated by the same enrolled device as the
-		// inner hop, so the WireGuard outer account is not needed for it.
-		if outerAcct == nil && !outerRun.isMASQUE() {
-			return fmt.Errorf("account holds no outer device: run \"register\" again")
-		}
-		outer = &nest{
-			run:      outerRun,
-			endpoint: endpoint,
-			label:    fmt.Sprintf("%s (%s)", endpoint, outerRun.name),
-		}
+	// 首次扫描会释放进程内外层 netstack；配置渲染仍需外层端点、协议与账号
+	// 引用。统一重建轻量外层描述，后续健康修复也复用同一保证。
+	if err := ensureOuterForRender(opts); err != nil {
+		return err
 	}
 
 	// -pick pins one endpoint; otherwise the working set is tried in cached
@@ -651,7 +573,6 @@ func runConnectInner(ctx context.Context, opts options) error {
 // — is deliberately gone: on the networks V1 targets Psiphon cannot dial its own
 // servers directly, so a session without an underlay never establishes a tunnel.
 func runConnectPsiphon(ctx context.Context, opts options) error {
-	chainUserProto = ""
 	if opts.mixedPort == 0 {
 		opts.mixedPort = core.DefaultMixedPort
 	}
@@ -831,7 +752,6 @@ func runConnectPsiphon(ctx context.Context, opts options) error {
 // relay — becomes the client's final egress. No external OpenVPN binary and no
 // sidecar SOCKS port: dialer-proxy chains the outbounds inside one core.
 func runConnectOpenVPN(ctx context.Context, opts options) error {
-	chainUserProto = ""
 	// The relay pick lives only in settings — there are no command-line flags
 	// for the region or the pin — so a `connect --openvpn` run that does not
 	// apply them silently ignores the node the user pinned in the picker and
@@ -1681,6 +1601,11 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 	if err := validateAccountFor(opts); err != nil {
 		return clientState{}, err
 	}
+	// 链式健康修复绕过 runConnectInner，且扫描会释放 outer；渲染前再次
+	// 确认外层描述存在，保证生成的是两个 dialer-proxy 出站而非单层承运者。
+	if err := ensureOuterForRender(opts); err != nil {
+		return clientState{}, err
+	}
 	// Capability-gate the performance tunings before rendering: enable the
 	// additive globals only if this core parses them, and fall back to the
 	// shipped gvisor/bbr when a chosen ip-stack/cc override is unsupported.
@@ -1890,13 +1815,19 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 		stageMsg(fmt.Sprintf("[%s] 下行实测 ≈ %d KB/s", label, probe.MeasuredBps/1024))
 	}
 
-	// The user-facing protocol: a dialer-proxy chain is WARP-in-WARP or MASQUE
-	// in MASQUE, not the carrier it happens to be rendered as.
+	// 面向用户的会话名必须保留 wwarp/masque-mm，不能用实际渲染的承运协议
+	// wg/awg/masque 覆盖，否则下一次健康修复会把两层会话误认成单层。
 	protoName := run.name
-	if chainUserProto != "" {
-		protoName = chainUserProto
+	if opts.sessionProto != "" {
+		protoName = opts.sessionProto
 	} else if opts.through != "" {
-		protoName = protoWWarp
+		// 兼容未经过 runConnectInner/修复入口的旧调用：两层都是 masque 时
+		// 识别为 masque-mm，其余 through 会话按历史语义识别为 GOOL。
+		if run.isMASQUE() && outer != nil && outer.run.isMASQUE() {
+			protoName = protoMASQUEMASQUE
+		} else {
+			protoName = protoWWarp
+		}
 	}
 	// ce.Country/Colo describe the WARP *carrier* (usually US). For a
 	// two-axis session (Psiphon / VPN Gate exit) the user-facing exit is a
@@ -1931,6 +1862,9 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 		DomainDirect: strings.Join(opts.domainDirect, ","),
 		DomainProxy:  strings.Join(opts.domainProxy, ","),
 	}
+	// 外层端点可能已从首选换成另一个可用边；保存实际承载值而不是 opts 中
+	// 最初的值。自动/固定标记决定修复时能否重新选择外层。
+	recordChainPlan(&state, opts, run.name)
 	state.MeasuredBps = probe.MeasuredBps
 	// The exit descriptor travels in state: health repair rebuilds the session
 	// from state.json alone, and without the relay it would silently drop the
@@ -1967,24 +1901,20 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 		state.NodeCity = probe.NodeCity
 	}
 
-	// Data plane proven — now, and only now, point the host at the tunnel.
-	// TUN mode leaves the proxy untouched (the tun device routes everything),
-	// and -no-proxy skips the WinINET edit entirely (manual/headless setups
-	// point apps at the mixed port themselves).
-	// Last checkpoint: the tunnel is up and verified, but if the user cancelled
-	// while that was happening, pointing the host at it would be a session
-	// nobody asked for. Returning here leaves the core to the caller's cleanup.
+	// 数据面已经证明可用，现在才允许接管宿主机。TUN 不改 WinINET，由虚拟网卡
+	// 与路由承载流量；-no-proxy 则要求应用自行指向 mixed-port。
+	// 最后一个检查点：如果用户在验证期间取消，绝不能在此时把宿主机指向一个
+	// 用户已经放弃的会话；直接返回取消错误，由调用方停止核心并清理。
 	if err := ctx.Err(); err != nil {
 		return clientState{}, err
 	}
+	proxyErr := ""
 	if !opts.tunMode && !opts.noProxy {
 		stageMsg(fmt.Sprintf("[%s] 数据面验证通过，设置系统代理…", label))
 		snap, err := core.SetSystemProxy(opts.mixedPort)
 		if err != nil && proxyHelperAllowed() {
-			// Security software on some hosts blocks every non-elevated
-			// write path (registry, wininet API, even reg.exe). The elevated
-			// daemon takes over: one UAC prompt now, and every later proxy
-			// edit this session (switch, disconnect, exit) is silent.
+			// 某些安全软件会拦截普通权限下的全部写入路径；改由一次 UAC 授权的
+			// 后台助手完成，同会话后续的切换、断开和退出就不再反复弹窗。
 			stageMsg(fmt.Sprintf("[%s] 代理写入被拦截，启动后台授权服务（仅本次需要 UAC 确认）…", label))
 			if herr := core.SetSystemProxyElevated(opts.mixedPort); herr == nil {
 				err = nil
@@ -1993,25 +1923,51 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 			}
 		}
 		if err != nil {
-			// The core is up and the mixed port serves verified traffic; a
-			// blocked host-side proxy edit (antivirus proxy-hijack heuristic,
-			// locked-down machine) must not tear down a working tunnel. Stay
-			// connected and surface a warning with the manual fallback.
-			state.ProxyWarn = err.Error()
+			// 核心与最终出口已经承载真实流量，不因宿主机代理写入失败而拆掉
+			// 可用隧道；但必须把接管结论标为降级并保留原因，供界面显示“直连中”。
+			proxyErr = err.Error()
+			state.ProxyWarn = proxyErr
 			stageMsg(fmt.Sprintf("[%s] 系统代理设置被拦截：请手动把系统/浏览器代理指向 127.0.0.1:%d", label, opts.mixedPort))
 		} else if raw, err := json.Marshal(snap); err == nil {
 			state.ProxySnap = raw
 		}
 	}
-	// TUN leaves WinINET alone, but the machine still has a second resolver: the
-	// router's. Windows asks both and keeps the first answer, and a LAN resolver
-	// a few milliseconds away always beats a DoH round trip through the exit —
-	// which is the leak a DNS test reports, and why domestic resolvers in the
-	// config did not fix it. Pointing the physical adapters at a public address
-	// puts their queries on the default route, where the tunnel answers them.
-	if opts.tunMode && dnsLeakProtected(opts) {
-		guardHostDNS(opts.tunDevice)
-		stageMsg(fmt.Sprintf("[%s] DNS 守护：%s", label, dnsGuardSummary()))
+	tunLogErr := opts.tunMonitor.failureLine()
+	tunAdapterErr := ""
+	dnsGuardErr := ""
+	if opts.tunMode {
+		// mihomo 把 TUN 创建失败当成非致命错误，仍会继续服务 mixed-port。
+		// 因此必须独立确认操作系统里确实有本次命名的 Started WinTUN 适配器。
+		if tunLogErr == "" {
+			if err := verifyRunningTunAdapter(opts.tunDevice); err != nil {
+				tunAdapterErr = err.Error()
+			}
+		}
+		// TUN 已接管 IP 流量，但 Windows 仍可能直接询问物理网卡上的 ISP DNS。
+		// 启用防漏时必须等守护真实成功；失败或残留 IPv6 解析器都只算降级接管。
+		if dnsLeakProtected(opts) {
+			if err := guardHostDNS(opts.tunDevice); err != nil {
+				dnsGuardErr = err.Error()
+				stageMsg(fmt.Sprintf("[%s] DNS 守护失败：%v", label, err))
+			} else {
+				stageMsg(fmt.Sprintf("[%s] DNS 守护：%s", label, dnsGuardSummary()))
+			}
+		}
+	}
+	decision := classifyHostCapture(hostCaptureInput{
+		tunMode:       opts.tunMode,
+		noProxy:       opts.noProxy,
+		proxyErr:      proxyErr,
+		tunLogErr:     tunLogErr,
+		tunAdapterErr: tunAdapterErr,
+		dnsGuardErr:   dnsGuardErr,
+	})
+	state.CaptureReady = decision.ready
+	state.CaptureWarn = decision.warn
+	if decision.ready {
+		stageMsg(fmt.Sprintf("[%s] 宿主机接管已确认", label))
+	} else {
+		stageMsg(fmt.Sprintf("[%s] 隧道已验证，但宿主机未完全接管：%s", label, decision.warn))
 	}
 	return state, nil
 }
@@ -2237,6 +2193,15 @@ func runDisconnectCmd(ctx context.Context, opts options) error {
 		}
 	}
 	state.Connected = false
+	// 隧道断开后，上一次会话的宿主机接管结论也失效，避免旧降级原因或旧的
+	// “已接管”标记被后续状态读取误用。
+	state.CaptureReady = false
+	state.CaptureWarn = ""
+	// 链拓扑只属于已结束的会话，断开时一并清除，避免下次读取旧外层端点。
+	state.OuterProto = ""
+	state.InnerProto = ""
+	state.OuterEndpoint = ""
+	state.OuterAutoPicked = false
 	// The recorded core is gone now; zero the pid so a later connect does not
 	// "kill" it again (KillByPID treats an already-dead pid as success, which
 	// printed a misleading "killed stale core" line on every connect).
