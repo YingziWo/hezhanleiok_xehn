@@ -306,9 +306,12 @@ func (u *natUI) paintHomeUptime(c *walk.Canvas, g homeGeo) {
 // and sweeps a scan band top-to-bottom while the brackets breathe; connected
 // pulses once per 3.4s and drifts the gloss sideways; idle only breathes halo.
 func (u *natUI) paintConnectButton(c *walk.Canvas, cx, cy, r float64) {
-	connecting := u.m.connecting || u.m.working
-	connected := u.m.connected && !connecting
-	winding := connecting && (!u.m.connecting || u.m.cancelling)
+	face := u.m.connectFace()
+	connecting := face == connectFaceConnecting || face == connectFaceCancelling || face == connectFaceDisconnecting
+	connected := face == connectFaceConnected
+	degraded := face == connectFaceDegraded
+	winding := face == connectFaceCancelling || face == connectFaceDisconnecting
+	tunnelUp := connected || degraded
 	light := th.window.R() >= 128
 	t := float64(time.Now().UnixNano()) / 1e9
 	// Halo and trace colours blend from the wallpaper actually painted under
@@ -319,7 +322,9 @@ func (u *natUI) paintConnectButton(c *walk.Canvas, cx, cy, r float64) {
 	switch {
 	case connected:
 		from, to, ring = th.connectFrom, th.connectTo, th.ok
-	case winding:
+	case winding || degraded:
+		// 接管失败时隧道可能仍在访问网络，但宿主机流量没有按预期进入它；
+		// 用橙色“直连中”承接原来的 proxyLost，也覆盖 TUN/DNS 接管失败。
 		from, to, ring = mix(th.warn, rx(255, 255, 255), 0.28), th.warn, th.warn
 	}
 	clickable := (!u.m.working || u.m.connecting) && !u.m.cancelling
@@ -333,7 +338,7 @@ func (u *natUI) paintConnectButton(c *walk.Canvas, cx, cy, r float64) {
 	switch {
 	case connected:
 		glowStr, amp = 0.16, 0.03
-	case winding:
+	case winding || degraded:
 		glowStr, period, amp = 0.12, 2.2, 0.04
 	case connecting:
 		glowStr, period, amp = 0.14, 2.2, 0.05
@@ -352,7 +357,7 @@ func (u *natUI) paintConnectButton(c *walk.Canvas, cx, cy, r float64) {
 			u.hexStroke(c, mix(base, ring, 0.42*(1-ph)),
 				u.hexPoints(cx, cy, R*1.045*(1+0.17*ph), R*0.2), 2)
 		}
-	} else if connected {
+	} else if tunnelUp {
 		ph := math.Mod(t, 3.4) / 3.4
 		u.hexStroke(c, mix(base, ring, 0.30*(1-ph)),
 			u.hexPoints(cx, cy, R*1.045*(1+0.12*ph), R*0.2), 2)
@@ -364,7 +369,7 @@ func (u *natUI) paintConnectButton(c *walk.Canvas, cx, cy, r float64) {
 	nodeA := 0.45
 	if connecting {
 		nodeA = 0.3 + 0.55*(0.5+0.5*math.Sin(2*math.Pi*t/1.6))
-	} else if connected {
+	} else if tunnelUp {
 		nodeA = 0.6
 	}
 	for _, v := range hexVerts(cx, cy, R*1.15) {
@@ -374,7 +379,7 @@ func (u *natUI) paintConnectButton(c *walk.Canvas, cx, cy, r float64) {
 	brkA := 0.35
 	if connecting {
 		brkA = 0.35 + 0.6*(0.5+0.5*math.Sin(2*math.Pi*t/1.6))
-	} else if connected {
+	} else if tunnelUp {
 		brkA = 0.6
 	}
 	brkCol := mix(base, ring, brkA)
@@ -386,7 +391,7 @@ func (u *natUI) paintConnectButton(c *walk.Canvas, cx, cy, r float64) {
 	u.hexFillGrad(c, main, from, to, cy, R)
 	// Top gloss; drifts sideways once connected.
 	gx := cx
-	if connected {
+	if tunnelUp {
 		gx = cx + 5*math.Sin(2*math.Pi*t/4.5)
 	}
 	u.softEllipse(c, mix(from, to, 0.28), rx(255, 255, 255), gx, cy-R*0.435, R*0.565, R*0.24, 0.32)
@@ -405,7 +410,8 @@ func (u *natUI) paintConnectButton(c *walk.Canvas, cx, cy, r float64) {
 	u.hexStroke(c, mix(mid, rx(255, 255, 255), rimA), u.hexPoints(cx, cy, R, R*0.2), 1.2)
 	u.hexStroke(c, mix(mid, rx(255, 255, 255), 0.16), u.hexPoints(cx, cy, R*0.826, R*0.16), 1.2)
 
-	// Mark: white power glyph, white check once the tunnel is up.
+	// 只有完全接管时才画白色对勾；降级态保留电源符号，避免橙色按键仍用
+	// 对勾暗示“一切已就绪”。
 	gy := cy - R*0.16
 	g := R * 0.56
 	if connected {
@@ -425,21 +431,19 @@ func (u *natUI) paintConnectButton(c *walk.Canvas, cx, cy, r float64) {
 	if r < 60 {
 		lf = u.f.f9
 	}
+	// 只有完整接管时才允许显示绿色“已连接”。proxyLost、系统代理写入失败、
+	// TUN 网卡未创建或 DNS 守护未完全生效都统一显示为橙色降级态。
 	label := tr("连接")
-	switch {
-	case connected && u.m.proxyLost:
-		// The tunnel is up but the host proxy was taken over by another client,
-		// so traffic is leaving directly. "已连接" here would be a lie about
-		// where the user's packets go.
+	switch face {
+	case connectFaceDegraded:
 		label = tr("直连中")
-	case connected:
+	case connectFaceConnected:
 		label = tr("已连接")
-	case winding:
+	case connectFaceDisconnecting:
 		label = tr("断开中")
-		if u.m.cancelling {
-			label = tr("正在取消")
-		}
-	case connecting:
+	case connectFaceCancelling:
+		label = tr("正在取消")
+	case connectFaceConnecting:
 		label = tr("连接中")
 	}
 	u.textC(c, label, lf, rx(255, 255, 255), u.r(cx-R*0.86, labelY, R*1.72, labelH))
@@ -531,9 +535,10 @@ func (u *natUI) paintHomeHints(c *walk.Canvas, g homeGeo) {
 		mode = tr("订阅模式")
 	}
 	exit := tr("直连")
-	if u.m.openvpn {
+	switch u.m.displayedExitSelection() {
+	case exitSelectionOpenVPN:
 		exit = "VPN Gate"
-	} else if u.m.psiphon {
+	case exitSelectionPsiphon:
 		exit = "Psiphon"
 	}
 	route := presetLabel(u.m.set.ProxyMode)
