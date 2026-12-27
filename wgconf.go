@@ -266,6 +266,17 @@ const (
 	mihomoChainSuffix = "-in-WARP"
 )
 
+// mihomoChainedInnerName 返回链式内层出站的唯一名称。代理组和 proxies
+// 列表必须共用该函数：MASQUE 套 MASQUE 的后缀是 -in-MASQUE，若组里仍引用
+// -in-WARP 会指向不存在的代理，真实 mihomo -t 会直接拒绝配置。
+func mihomoChainedInnerName(outerRun, innerRun protoRun) string {
+	suffix := mihomoChainSuffix
+	if outerRun.isMASQUE() {
+		suffix = "-in-MASQUE"
+	}
+	return mihomoName(innerRun) + suffix
+}
+
 func renderMihomoConf(o options, endpoint string, run protoRun) ([]byte, error) {
 	proxies, err := mihomoProxies(o, endpoint, run)
 	if err != nil {
@@ -534,13 +545,8 @@ func mihomoProxies(o options, endpoint string, run protoRun) ([][]kv, error) {
 	// inner here would only make Cloudflare drop the inner tunnel's packets: it
 	// routes the 172.16.0.2 every WARP device is assigned, nothing else. The
 	// in-process scan nests two 172.16.0.2 netstacks the same way and works.
-	innerSuffix := mihomoChainSuffix
-	if outer.run.isMASQUE() {
-		// "MASQUE H3 WARP-in-MASQUE" tells the reader which hop type is nested;
-		// "-in-WARP" would describe a wwarp pair even when both hops are masque.
-		innerSuffix = "-in-MASQUE"
-	}
-	inner, err := mihomoProxy(o, mihomoName(run)+innerSuffix, endpoint, run, nestedMTU(o.mtu), confDNSList(o))
+	// 内层名由共享函数决定，确保这里的 proxies 与 client.go 的代理组引用一致。
+	inner, err := mihomoProxy(o, mihomoChainedInnerName(outer.run, run), endpoint, run, nestedMTU(o.mtu), confDNSList(o))
 	if err != nil {
 		return nil, err
 	}
