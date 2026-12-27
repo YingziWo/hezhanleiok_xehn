@@ -1367,6 +1367,12 @@ func (u *natUI) statusLoop() {
 	if st, err := loadState(); err == nil && st.Connected {
 		if _, _, terr := core.Traffic(st.APIPort); terr != nil {
 			st.Connected = false
+			st.CaptureReady = false
+			st.CaptureWarn = ""
+			st.OuterProto = ""
+			st.InnerProto = ""
+			st.OuterEndpoint = ""
+			st.OuterAutoPicked = false
 			st.ExitIP, st.ExitIPv6, st.Country, st.Colo, st.NodeCity = "", "", "", "", ""
 			st.CorePID, st.PsiphonPID = 0, 0
 			_ = saveState(st)
@@ -2349,11 +2355,23 @@ func (u *natUI) retryProxySet() {
 		st.ProxySnap = raw
 	}
 	st.ProxyWarn = ""
+	// 系统代理已经通过写入与读回校验，原先仅有的接管降级因素被消除；
+	// state.json 与首页一起恢复为完全接管状态，避免仍需等到下一次重连。
+	st.CaptureReady = true
+	st.CaptureWarn = ""
 	if serr := saveState(st); serr != nil {
 		u.sync(func() { u.addLog("状态保存失败: "+serr.Error(), true) })
 		return
 	}
-	u.sync(func() { u.addLog("系统代理设置成功", false) })
+	u.sync(func() {
+		// 不必等下一轮磁盘轮询：用户已看到重试成功，按钮和侧栏应立即从橙色
+		// “直连中”恢复为绿色“已连接”。
+		u.m.status.CaptureReady = true
+		u.m.status.CaptureWarn = ""
+		u.m.status.ProxyWarn = ""
+		u.addLog("系统代理设置成功", false)
+		u.invalidate()
+	})
 }
 
 func (u *natUI) addLog(text string, err bool) {
@@ -2485,6 +2503,13 @@ func (u *natUI) action(id string) {
 				return
 			}
 			m.proto = p
+			// 链式协议没有第三层可承载 Psiphon/OpenVPN；切换时同步清掉界面
+			// 意图并立即持久化，避免重连后裸链仍显示“出口 VPN Gate”或下次
+			// 切回普通协议时意外恢复旧出口。
+			if m.clearIncompatibleExits(p) {
+				u.persistSession()
+				u.addLog(tr("链式协议不支持叠加第三层出口，已关闭 Psiphon/OpenVPN 出口选择"), false)
+			}
 			m.pin = ""
 			// Nested protocols cannot carry IPv6 (inner MTU is below the v6
 			// minimum), so the family follows the capability down to v4 rather
@@ -2895,19 +2920,12 @@ func (u *natUI) connectAsync() {
 	// once the core dies (EOF) or the window does (ctx).
 	pr, pw := io.Pipe()
 	o.coreLog = pw
-	// mihomo treats a failed TUN inbound as non-fatal: it logs the error and
-	// keeps serving the mixed port, so WaitReady and the tunnel verification
-	// both pass while the host has no capture at all. Record the line so the
-	// connect result can say "TUN failed" instead of a bare "connected".
-	var tunMu sync.Mutex
-	var tunErr string
-	o.coreTap = func(line string) {
-		if strings.Contains(line, "Start TUN listening error") || strings.Contains(line, "configure tun interface") {
-			tunMu.Lock()
-			tunErr = line
-			tunMu.Unlock()
-		}
-	}
+	// mihomo 创建 TUN 入站失败时仍会继续服务 mixed-port，控制器就绪和隧道
+	// 验证都可能通过。把日志观察器交给后台流水线共享，使最终 state 在返回
+	// 前就能记录“宿主机未接管”，而不是等前端事后根据局部日志补救。
+	tunMonitor := &tunLaunchMonitor{}
+	o.tunMonitor = tunMonitor
+	o.coreTap = tunMonitor.observe
 	// A busy session makes the core emit thousands of lines a minute. Posting
 	// one u.sync per line blocked the reader on the UI thread and buried the
 	// repaint queue — the "after a while the window stops responding" report.
@@ -3016,9 +3034,6 @@ func (u *natUI) connectAsync() {
 		connectStage = u.connectStageHook
 		defer func() { connectStage = nil }()
 		err := runConnectCmd(ctx, o)
-		tunMu.Lock()
-		te := tunErr
-		tunMu.Unlock()
 		_ = pw.Close()
 		cancel()
 		u.sync(func() {
@@ -3028,15 +3043,21 @@ func (u *natUI) connectAsync() {
 			u.m.working = false
 			u.m.cancelling = false
 			u.m.connectAt = time.Time{}
-			// Reflect the outcome immediately: leaving connected untouched here
-			// let the button flash "connect" between the spinner stopping and
-			// the status loop's next 2s poll picking up the new state.
+			// 立即反映最终结果：这里若不更新 connected，按钮会在转圈停止后闪回
+			// “连接”，直到 2 秒轮询读到新状态，用户会误以为刚才的连接失败。
 			u.m.connected = err == nil
-			// Refresh the status from disk too: the cached one predates this
-			// connect, and its stale proxy_warn flashed the blocked banner for
-			// a second even when this connect set the proxy fine.
+			// 同时从磁盘刷新状态；缓存早于本次连接，旧 ProxyWarn 会让已经成功
+			// 设置代理的会话仍短暂显示被拦截横幅。
 			if st, lerr := loadState(); lerr == nil {
 				u.m.status = st
+			} else if err == nil {
+				// 后端成功但状态文件不可读时不能继承上一次会话的接管结论；
+				// 按未确认接管显示降级态，并把原因留给日志排错。
+				u.m.status = clientState{
+					Connected:    true,
+					CaptureReady: false,
+					CaptureWarn:  "读取连接状态失败：" + lerr.Error(),
+				}
 			}
 			if err != nil {
 				if errors.Is(err, context.Canceled) {
@@ -3057,9 +3078,13 @@ func (u *natUI) connectAsync() {
 				}
 				u.addLog(err.Error(), true)
 			} else {
-				u.addLog("已连接", false)
-				if te != "" && o.tunMode {
-					u.addLog(tr("TUN 网卡创建失败，本次连接不会接管系统流量：")+te, true)
+				if u.m.status.CaptureReady {
+					u.addLog("已连接", false)
+				} else {
+					u.addLog("隧道已建立，但宿主机未接管", true)
+					if u.m.status.CaptureWarn != "" {
+						u.addLog(u.m.status.CaptureWarn, true)
+					}
 				}
 				// A new session starts with a clean slate: any "proxy lost" note
 				// from a previous run describes a session that no longer exists.
