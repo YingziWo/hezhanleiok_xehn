@@ -197,27 +197,24 @@ type clientSettings struct {
 
 	// StartupNoticeCount 记录启动提示框的触发计数器（0~9，满10归零）
 	StartupNoticeCount int `json:"startup_notice_count"`
-
-
-
 }
 
 const settingsName = "settings.json"
 
 func defaultSettings() clientSettings {
 	return clientSettings{
-		Theme:        themeLight,
-		Lang:         langZH,
-		Proto:        protoAWG,
-		OuterProto:   protoWG,
-		InnerProto:   protoWG,
-		AutoRepair:   true,
-		MixedPort:    core.DefaultMixedPort,
-		APIPort:      core.DefaultAPIPort,
-		CaptureMode:  captureProxy,
-		IPFamily:     famV4,
-		TimeoutSec:   2,
-		DNSLeak:      true,
+		Theme:       themeLight,
+		Lang:        langZH,
+		Proto:       protoAWG,
+		OuterProto:  protoWG,
+		InnerProto:  protoWG,
+		AutoRepair:  true,
+		MixedPort:   core.DefaultMixedPort,
+		APIPort:     core.DefaultAPIPort,
+		CaptureMode: captureProxy,
+		IPFamily:    famV4,
+		TimeoutSec:  2,
+		DNSLeak:     true,
 		// Global by default. The shipped rule set is the one that sends every
 		// domain through the exit; 自定义 was the default before and it silently
 		// ran on whatever the rule editor happened to contain, which on a fresh
@@ -384,6 +381,13 @@ func (s *clientSettings) normalize() {
 	}
 	if s.InnerProto == "" {
 		s.InnerProto = protoWG
+	}
+	// WARP 链式协议已由外层承载内层，不允许再残留第三层出口意图。
+	// 这同时清洗旧版本可能写入的“GOOL + OpenVPN/Psiphon”不一致设置；
+	// 订阅模式的前置节点不是 WARP proto，继续允许叠加出口。
+	if s.ConnMode != "subscription" && protoChained(s.Proto) {
+		s.Psiphon = false
+		s.OpenVPN = false
 	}
 	if s.CaptureMode == "" {
 		if s.Tun != nil && *s.Tun {
