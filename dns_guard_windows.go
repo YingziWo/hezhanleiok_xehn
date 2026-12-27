@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/xhwarp/warp-client/internal/core"
@@ -27,57 +28,43 @@ func dnsGuardPath() string {
 	return filepath.Join(d, "dns-guard.json")
 }
 
-// guardHostDNS points the physical adapters at a resolver that leaves through the
-// tunnel, and restores them on disconnect.
+// guardHostDNS 把宿主机活动网卡的解析器指向只能经隧道到达的地址，并在失败时
+// 立即回滚。返回 error 表示 DNS 守护未完全生效，调用方据此把宿主机接管标为降级。
 //
-// Without this the machine has two resolvers: the tunnel's (answered by mihomo)
-// and the router's (answered by the ISP). Windows asks both and takes whichever
-// answers first, and a LAN resolver a few milliseconds away always beats a DoH
-// round trip through Singapore — which is exactly the "DNS leak" a test reports,
-// and why the domestic resolvers in the config did not fix it: they were never
-// the ones being asked.
-func guardHostDNS(tunName string) {
+// 如果不改系统网卡，Windows 会同时询问隧道解析器和路由器下发的 ISP 解析器；
+// 局域网解析器通常更快返回，导致应用看似在用隧道、DNS 查询却从本地泄漏。
+func guardHostDNS(tunName string) error {
 	path := dnsGuardPath()
 	if path == "" {
-		return
+		return fmt.Errorf("无法定位 DNS 守护快照路径")
 	}
-	// Changing an adapter's resolvers needs elevation, and so does putting them
-	// back. A run without it can only ever half-commit: it leaves the host
-	// pointing at the guard addresses and then fails to restore them on exit
-	// ("cannot restore the host resolvers: WLAN: exit status 1: 请求的操作需要提升"),
-	// stranding every future session on public resolvers until someone happens
-	// to start the client elevated. Skip the whole thing instead — the leak it
-	// guards against is less bad than a machine left in a state this process
-	// cannot undo.
+	// 修改解析器需要管理员权限，恢复同样需要。未提升时必须在写入前退出：
+	// 否则可能只改成功一半，退出时又无法恢复，留下无法解析域名的宿主机。
 	if !core.IsElevated() {
 		log.Printf("dns guard: skipped, changing the host resolvers needs administrator rights (restart as administrator to enable it)")
-		return
+		return fmt.Errorf("修改宿主机解析器需要 administrator 权限")
 	}
-	// A previous session that died without cleanup would otherwise record its
-	// own guard addresses as "the user's configuration" and restore those.
+	// 先清掉上次异常退出留下的记录，避免把旧的守护地址误当成用户原配置。
 	restoreHostDNS()
 	if err := core.GuardSystemDNS(tunName, path); err != nil {
 		log.Printf("dns guard: cannot point the host resolvers at the tunnel: %v", err)
-		return
+		return fmt.Errorf("写入宿主机解析器失败：%w", err)
 	}
-	// The guard now points every adapter at the TUN's peer address, which is only
-	// answerable while the tunnel is actually up. Prove it answers before
-	// declaring success: a resolver that is unreachable is worse than a leaky
-	// one, because it looks like "the client broke my internet". On failure the
-	// snapshot is restored, so the machine keeps working (with the leak the test
-	// reports) instead of losing DNS entirely.
+	// 守护地址是 TUN 的对端地址，只有隧道真正可用时才能回答。必须先用真实
+	// 查询证明它可达；失败就恢复快照，宁可保留原解析路径也不能让宿主机断 DNS。
 	if err := verifyGuardedDNS(); err != nil {
 		log.Printf("dns guard: tunnel resolver did not answer (%v); restoring the host resolvers", err)
 		restoreHostDNS()
-		return
+		return fmt.Errorf("TUN 解析器未通过真实查询验证：%w", err)
 	}
-	// Success above only proves the v4 path. An IPv6 resolver that survived (or
-	// came back over RDNSS) is invisible to that check and leaks silently, which
-	// is how the 1.1.63 report still showed the ISP's resolvers.
+	// 上面的查询只能证明 IPv4 路径。仍存活或被路由器 RDNSS 重新下发的 IPv6
+	// 解析器会绕过 TUN，发现后必须把接管结论标为降级，不能继续显示完全接管。
 	if leak := core.LeakyIPv6Resolvers(tunName); len(leak) > 0 {
 		log.Printf("dns guard: these IPv6 resolvers are still outside the tunnel and will answer behind its back: %v", leak)
+		return fmt.Errorf("仍存在可能绕过隧道的 IPv6 解析器：%s", strings.Join(leak, "，"))
 	}
 	log.Printf("dns guard: host resolvers now leave through the tunnel (backup in %s)", filepath.Base(path))
+	return nil
 }
 
 // verifyGuardedDNS resolves a mainland name through whatever the host now uses.
