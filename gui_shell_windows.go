@@ -309,18 +309,17 @@ func (u *natUI) paintSidebar(c *walk.Canvas) {
 	u.strokeRound(c, mix(th.sidebar, th.accent2, 0.35), vr, 9)
 	u.textC(c, ver, u.f.f8, th.accent2, vr)
 
-	// Connection state under the brand: status word only, no session clock —
-	// the readable clock lives under the connect disc on Home.
+	// 品牌下方的连接状态与首页大按钮共用 connectFace，保证接管降级时两边
+	// 都不会继续显示绿色“已连接”。会话计时仍只画在首页按钮下方。
 	st, col := tr("未连接"), th.faint
-	switch {
-	case u.m.connecting:
+	switch u.m.connectFace() {
+	case connectFaceConnecting, connectFaceCancelling:
 		st, col = tr("连接中…"), th.warn
-	case u.m.connected && u.m.proxyLost:
-		// Same wording as the home disc: the tunnel is up but the host proxy is
-		// gone, so traffic is leaving directly. Two different answers in one
-		// window is how a user ends up trusting the wrong one.
+	case connectFaceDisconnecting:
+		st, col = tr("断开中…"), th.warn
+	case connectFaceDegraded:
 		st, col = tr("直连中"), th.warn
-	case u.m.connected:
+	case connectFaceConnected:
 		st, col = tr("已连接"), th.ok
 	}
 	stY := verY + 26
