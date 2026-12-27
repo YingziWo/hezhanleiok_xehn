@@ -49,7 +49,6 @@ func runConnectSubscription(ctx context.Context, opts options) error {
 	opts.speedGate = false
 	// A stale chain from an earlier mode A run must not leak into the render.
 	outer = nil
-	chainUserProto = ""
 
 	// Auto-select resolves here, not only in the settings snapshot: a repair
 	// rebuilds options from state.json + settings.json and must reach the same
