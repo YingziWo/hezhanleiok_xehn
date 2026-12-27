@@ -218,24 +218,40 @@ func checkDataPlane(mixedPort int, family string) healthResult {
 	return healthResult{OK: true, ExitIP: probe.ExitIP, ExitIPv6: probe.ExitIPv6}
 }
 
-// optionsFromState rebuilds connect options from a persisted session, so a
-// repair can re-render and re-verify the same kind of tunnel. Ports, protocol
-// and mode come from the state; the endpoint deliberately does not - rotating
-// away from the dead one is the whole point.
+// optionsFromState 从持久化会话重建连接 options，使健康修复能按原协议、端口、
+// 分流与 DNS 设置重新渲染和验证。内层端点故意不固定，因为淘汰失效端点正是
+// 修复目的；嵌套协议则额外恢复外层协议、内层协议和可选的外层端点。
 //
-// A Psiphon session IS represented here, but only for its underlay half: the
-// base protocol is a WARP layer, so rotating it is a legitimate repair, while
-// the exit sidecar is not something options express. repairOnce recognises
-// opts.psiphonMode and brings Psiphon back up on whatever endpoint it picks.
+// Psiphon 只在这里恢复其底层 WARP 部分，出口侧车由 repairOnce 按
+// psiphonMode 重新拉起；OpenVPN 的完整中继描述由后续字段恢复。
 func optionsFromState(st clientState) options {
 	proto := st.Proto
 	if proto == "" {
 		proto = protoAWG
 	}
-	// The persisted protocol for a chain is the user-facing "wwarp"; repairing
-	// it needs its outer endpoint, which the state does not carry, so a chain
-	// is repaired by a fresh pick rather than reproduced here.
 	opts := defaultConnectOptions(proto, st.TUN, false)
+	opts.sessionProto = proto
+	// 嵌套会话的修复必须恢复用户最初选择的完整拓扑。新状态直接保存外层、
+	// 内层与实际外层端点；旧状态缺少这些字段时，GOOL 从设置恢复协议配对，
+	// masque-mm 固定恢复两层 masque，并将外层视为可重新自动选择。
+	if proto == protoWWarp || proto == protoMASQUEMASQUE {
+		settings := loadSettings()
+		plan, planErr := chainPlanForRepair(
+			proto,
+			st.OuterProto,
+			st.InnerProto,
+			st.OuterEndpoint,
+			st.OuterAutoPicked || st.OuterEndpoint == "",
+			settings.OuterProto,
+			settings.InnerProto,
+		)
+		if planErr == nil {
+			opts.outerProto = plan.OuterProto
+			opts.innerProto = plan.InnerProto
+			opts.through = plan.OuterEndpoint
+			opts.outerAutoPicked = plan.OuterAutoPicked
+		}
+	}
 	opts.mixedPort = st.MixedPort
 	opts.apiPort = st.APIPort
 	if opts.mixedPort == 0 {
@@ -269,9 +285,12 @@ func optionsFromState(st clientState) options {
 	opts.dnsLeak = st.DNSLeak
 	opts.domainDirect = splitStoredList(st.DomainDirect)
 	opts.domainProxy = splitStoredList(st.DomainProxy)
-	// A Psiphon session re-launches its exit with the same region it was
-	// started with, so a repair never swaps the user's chosen country.
+	// Psiphon 会话必须恢复出口模式与原先选择的地区，不能只恢复底层协议；
+	// 无论修复由独立 guard 还是 GUI 备用所有权人发起，都必须沿用同一事实。
 	opts.psiphonRegion = st.PsiphonRegion
+	if st.PsiphonMode {
+		opts.psiphonMode = true
+	}
 	// Mode B: the front node and the whole proxy list live in settings.json,
 	// not in state.json. A repair that skipped them would render a WARP config
 	// for a session that never used WARP.
@@ -420,12 +439,23 @@ func repairOnce(ctx context.Context, opts options, dead string, tried map[string
 	if dead != "" {
 		tried[dead] = true
 	}
+	userProto := opts.sessionProto
+	if userProto == "" {
+		userProto = opts.proto
+	}
+	label := protoLabel(userProto)
 	// A repair can be the first thing this process does (auto-repair after a
 	// restart), and a warm scan cache would otherwise skip the account load
 	// that doScan performs. Without it the config renders with no device
 	// identity at all — there is no built-in fallback any more.
 	if err := ensureAccount(ctx, opts); err != nil {
 		logf(fmt.Sprintf("修复失败：%v", err))
+		return clientState{}, false
+	}
+	// 链式修复必须先把 wwarp/masque-mm 还原为实际外层承运、内层协议与
+	// 外层端点，再读取对应链缓存；自动外层允许重新挑选，固定外层保持原位。
+	if err := resolveChainOptions(ctx, &opts, label); err != nil {
+		logf(fmt.Sprintf("修复失败：恢复嵌套协议拓扑失败：%v", err))
 		return clientState{}, false
 	}
 	cDir, err := coreDir()
@@ -443,7 +473,6 @@ func repairOnce(ctx context.Context, opts options, dead string, tried map[string
 		logf(fmt.Sprintf("修复失败：无法获取端点列表：%v", err))
 		return clientState{}, false
 	}
-	label := protoLabel(opts.proto)
 	if opts.psiphonMode {
 		label += "+Psiphon"
 	}
@@ -793,6 +822,12 @@ func giveUp(logf func(string)) {
 			}
 		}
 		prev.Connected = false
+		prev.CaptureReady = false
+		prev.CaptureWarn = ""
+		prev.OuterProto = ""
+		prev.InnerProto = ""
+		prev.OuterEndpoint = ""
+		prev.OuterAutoPicked = false
 		prev.CorePID = 0
 		prev.PsiphonMode = false
 		prev.PsiphonPID = 0
@@ -996,7 +1031,6 @@ func runHealthGuardCmd(ctx context.Context, opts options) error {
 				repairOpts := optionsFromState(st)
 				repairOpts.mixedPort = st.MixedPort
 				repairOpts.apiPort = st.APIPort
-				repairOpts.psiphonMode = true
 				tried := map[string]bool{}
 				if _, ok := repairOnce(ctx, repairOpts, st.Endpoint, tried, logf); ok {
 					logf("已在新的基础端点上恢复 Psiphon 会话")
