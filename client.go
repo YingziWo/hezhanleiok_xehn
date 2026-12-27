@@ -234,29 +234,41 @@ func statePath() (string, error) {
 // clientState is persisted between invocations so status can report the active
 // endpoint and the disconnect can restore the exact prior system-proxy state.
 type clientState struct {
-	Proto     string `json:"proto"`
-	Endpoint  string `json:"endpoint"`
-	ExitIP    string `json:"exit_ip,omitempty"`
-	ExitIPv6  string `json:"exit_ipv6,omitempty"`
-	Country   string `json:"country,omitempty"`
-	Colo      string `json:"colo,omitempty"`
-	NodeCity  string `json:"node_city,omitempty"`
-	LatencyMS int64  `json:"latency_ms,omitempty"`
-	TunLatMS  int64  `json:"tun_latency_ms,omitempty"`
-	LossPct   string `json:"loss,omitempty"`
-	Connected bool   `json:"connected"`
-	MixedPort int    `json:"mixed_port"`
-	APIPort   int    `json:"api_port"`
-	CorePID   int    `json:"core_pid,omitempty"`
-	TUN       bool   `json:"tun"`
-	AllowLan  bool   `json:"allow_lan,omitempty"`
-	Family    string `json:"family,omitempty"`
-	StartedAt string `json:"started_at,omitempty"`
-	ProxySnap []byte `json:"proxy_snapshot,omitempty"`
+	Proto string `json:"proto"`
+	// 嵌套会话的修复拓扑：Proto 保存用户认知的 wwarp/masque-mm，以下字段
+	// 保存实际两层协议、外层端点及是否自动选择，避免健康修复降级成单层。
+	OuterProto      string `json:"outer_proto,omitempty"`
+	InnerProto      string `json:"inner_proto,omitempty"`
+	OuterEndpoint   string `json:"outer_endpoint,omitempty"`
+	OuterAutoPicked bool   `json:"outer_auto_picked,omitempty"`
+	Endpoint        string `json:"endpoint"`
+	ExitIP          string `json:"exit_ip,omitempty"`
+	ExitIPv6        string `json:"exit_ipv6,omitempty"`
+	Country         string `json:"country,omitempty"`
+	Colo            string `json:"colo,omitempty"`
+	NodeCity        string `json:"node_city,omitempty"`
+	LatencyMS       int64  `json:"latency_ms,omitempty"`
+	TunLatMS        int64  `json:"tun_latency_ms,omitempty"`
+	LossPct         string `json:"loss,omitempty"`
+	Connected       bool   `json:"connected"`
+	MixedPort       int    `json:"mixed_port"`
+	APIPort         int    `json:"api_port"`
+	CorePID         int    `json:"core_pid,omitempty"`
+	TUN             bool   `json:"tun"`
+	AllowLan        bool   `json:"allow_lan,omitempty"`
+	Family          string `json:"family,omitempty"`
+	StartedAt       string `json:"started_at,omitempty"`
+	ProxySnap       []byte `json:"proxy_snapshot,omitempty"`
 	// ProxyWarn records why the WinINET proxy edit failed while the tunnel
 	// itself is verified working (e.g. antivirus proxy-hijack heuristics
 	// blocking the registry write). Empty means the proxy was set normally.
 	ProxyWarn string `json:"proxy_warn,omitempty"`
+	// CaptureReady 表示宿主机已被本次选择的接管方式实际接管；它和 Connected
+	// 分开保存，因为 TUN 或系统代理失败时隧道本身仍可能通过混合端口传输数据。
+	// 旧状态文件缺少该字段时按未确认处理，重新连接会写入明确结果。
+	CaptureReady bool `json:"capture_ready"`
+	// CaptureWarn 记录接管降级的具体原因，供首页状态、日志和排错使用。
+	CaptureWarn string `json:"capture_warn,omitempty"`
 	// NoProxy records that -no-proxy deliberately left the host's own proxy
 	// alone. The health guard must not read "the system proxy is not ours" as
 	// "the session was taken over" for such a session — it never was ours.
@@ -796,7 +808,9 @@ func renderClientConfig(opts options, ce cachedEndpoint, run protoRun) ([]byte, 
 		proxyBody = strings.TrimPrefix(string(proxYAML), "proxies:\n")
 		egressName = mihomoName(run)
 		if outer != nil {
-			egressName += mihomoChainSuffix
+			// 组里必须引用 mihomoProxies 实际生成的链式内层名；MASQUE 套
+			// MASQUE 使用 -in-MASQUE，不能沿用 GOOL 的 -in-WARP。
+			egressName = mihomoChainedInnerName(outer.run, run)
 		}
 	}
 
@@ -2630,6 +2644,11 @@ func (s clientState) statusLine() string {
 	}
 	if s.ProxyWarn != "" {
 		parts = append(parts, "proxy=manual")
+	}
+	if !s.CaptureReady {
+		// 命令行状态也必须保留“隧道已通但宿主机未完全接管”的区别，
+		// 否则脚本只看到 connected 仍会误判所有系统流量都已进入隧道。
+		parts = append(parts, "capture=degraded")
 	}
 	return strings.Join(parts, " ")
 }
