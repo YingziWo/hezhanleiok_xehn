@@ -223,24 +223,14 @@ func (u *natUI) homeLayout() homeGeo {
 // another page, or a zero-size client area), so the caller can fall back to a
 // whole-window repaint instead of leaving a stale frame up.
 func (u *natUI) invalidateKeyBox() bool {
-	if u.m.page != pageHome || u.mw == nil || u.k <= 0 || u.dw <= 0 {
+	if u.m.page != pageHome || u.cw == nil {
 		return false
 	}
-	g := u.homeLayout()
-	if g.discR <= 0 {
-		return false
-	}
-	// The halo reaches R+30 design px and the outer pulse ring R*1.22; 1.45
-	// leaves margin for both at every breakpoint.
-	reach := g.discR * 1.45
-	x := u.sx(g.cx - reach)
-	y := u.sy(g.discCY - reach)
-	w := u.s(reach * 2)
-	h := u.s(reach * 2)
-	if bottom := u.sy(g.uptimeY + g.uptimeH); bottom > y+h {
-		h = bottom - y
-	}
-	return u.invalidateRect(walk.Rectangle{X: x, Y: y, Width: w, Height: h})
+	// 曾只失效按键的小矩形以节省重绘；但 bufferedPaint 会为部分更新创建
+	// 局部位图，日志刷新又同时发起全量失效，两块更新区域交替时会出现
+	// 小方块/按钮/文字交叉闪烁。动画统一重绘完整的缓冲帧，避免混合局部帧。
+	u.invalidate()
+	return true
 }
 
 // paintHome paints the home page.
@@ -276,7 +266,50 @@ func (u *natUI) paintHome(c *walk.Canvas) {
 // key. Connected reads the session uptime; connecting reads the attempt's
 // elapsed time (mm:ss under an hour) so the wait is measurable; idle keeps the
 // slot empty so the vertical rhythm does not jump between states.
+const (
+	volunteerExitRiskLeft  = "出口资源含自愿者提供端点连接"
+	volunteerExitRiskRight = "请注意个人隐私的保护。"
+	homeUptimeRiskGap      = 12.0
+	homeUptimeEdgePad      = 8.0
+)
+
+type homeRiskWidths struct {
+	left, timer, right float64
+}
+
+// homeRiskFits 检查以计时数字为中心排布后，左右提示是否都留在首页内容区。
+// 不能只比较总宽度：左右文案长度不同，较短一侧可能先越出侧栏边界。
+func homeRiskFits(g homeGeo, w homeRiskWidths, gap, edgePad float64) bool {
+	timerLeft := g.cx - w.timer/2
+	timerRight := g.cx + w.timer/2
+	return timerLeft-gap-w.left >= g.x+edgePad &&
+		timerRight+gap+w.right <= g.x+g.w-edgePad
+}
+
+// pickHomeRiskWidthIndex 选择能完整容纳两段提示的最大字号档位。调用方按
+// 16pt→13pt→11pt→10pt→9pt 排列；若极窄窗口连最小档也放不下，返回最小档，
+// 由绘制阶段继续压缩间距而不裁掉文字。
+func pickHomeRiskWidthIndex(g homeGeo, widths []homeRiskWidths, gap, edgePad float64) int {
+	for i, w := range widths {
+		if homeRiskFits(g, w, gap, edgePad) {
+			return i
+		}
+	}
+	if len(widths) == 0 {
+		return 0
+	}
+	return len(widths) - 1
+}
+
 func (u *natUI) paintHomeUptime(c *walk.Canvas, g homeGeo) {
+	if u.m.noticeActive() {
+		col := th.warn
+		if u.m.notice.kind == homeNoticeHostOffline {
+			col = th.bad
+		}
+		u.textC(c, u.m.noticeMessage(), u.f.f10b, col, u.r(g.x, g.uptimeY, g.w, g.uptimeH))
+		return
+	}
 	var d time.Duration
 	switch {
 	case u.m.connected:
@@ -291,8 +324,44 @@ func (u *natUI) paintHomeUptime(c *walk.Canvas, g homeGeo) {
 		s := int64(d.Seconds())
 		txt = fmt.Sprintf("%02d:%02d", s/60, s%60)
 	}
-	u.textC(c, txt, u.f.fmonoL, th.dim,
-		u.r(g.cx-120, g.uptimeY, 240, g.uptimeH))
+	timerFont := u.f.fmonoL
+	timerW := float64(u.measure(c, txt, timerFont)) / u.k
+	if u.m.displayedVolunteerExitRisk() {
+		leftText, rightText := tr(volunteerExitRiskLeft), tr(volunteerExitRiskRight)
+		// 计时与两侧提示作为一个整体随可用宽度选择字号档位：宽窗口保持与
+		// 计时相同的 16pt，拉窄后依次下降，避免文字越过侧栏或右边界。
+		fonts := []*walk.Font{u.f.fmonoL, u.f.fmonoM, u.f.fmonoS, u.f.fmono, u.f.fmonoTiny}
+		widths := make([]homeRiskWidths, len(fonts))
+		for i, f := range fonts {
+			widths[i] = homeRiskWidths{
+				// 文案矩形各留 2 设计像素余量，抵消 GDI MeasureTextPixels 的
+				// 取整与抗锯齿边界，避免最后一个字触发省略号。
+				left:  float64(u.measure(c, leftText, f))/u.k + 2,
+				timer: float64(u.measure(c, txt, f)) / u.k,
+				right: float64(u.measure(c, rightText, f))/u.k + 2,
+			}
+		}
+		idx := pickHomeRiskWidthIndex(g, widths, homeUptimeRiskGap, homeUptimeEdgePad)
+		timerFont = fonts[idx]
+		w := widths[idx]
+		gap := homeUptimeRiskGap
+		if !homeRiskFits(g, w, gap, homeUptimeEdgePad) {
+			// 最小字号在极限宽度仍差几像素时只收紧间距，不截断用户需要读的
+			// 隐私告知。窗口本身已有 880 像素下限，正常不会走到这里。
+			gap = 4
+		}
+		timerW = w.timer
+		// 先画计时，再画左右提示；计时中心始终与连接按钮/内容区中心对齐。
+		u.textC(c, txt, timerFont, th.dim,
+			u.r(g.cx-timerW/2-2, g.uptimeY, timerW+4, g.uptimeH))
+		u.textR(c, leftText, timerFont, th.warn,
+			u.r(g.cx-timerW/2-gap-w.left, g.uptimeY, w.left, g.uptimeH))
+		u.textL(c, rightText, timerFont, th.warn,
+			u.r(g.cx+timerW/2+gap, g.uptimeY, w.right, g.uptimeH))
+		return
+	}
+	u.textC(c, txt, timerFont, th.dim,
+		u.r(g.cx-timerW/2-2, g.uptimeY, timerW+4, g.uptimeH))
 }
 
 // ---------------------------------------------------------------------------
@@ -308,6 +377,7 @@ func (u *natUI) paintHomeUptime(c *walk.Canvas, g homeGeo) {
 func (u *natUI) paintConnectButton(c *walk.Canvas, cx, cy, r float64) {
 	face := u.m.connectFace()
 	connecting := face == connectFaceConnecting || face == connectFaceCancelling || face == connectFaceDisconnecting
+	motion := connecting && face != connectFaceConnecting
 	connected := face == connectFaceConnected
 	degraded := face == connectFaceDegraded
 	winding := face == connectFaceCancelling || face == connectFaceDisconnecting
@@ -327,6 +397,11 @@ func (u *natUI) paintConnectButton(c *walk.Canvas, cx, cy, r float64) {
 		// 用橙色“直连中”承接原来的 proxyLost，也覆盖 TUN/DNS 接管失败。
 		from, to, ring = mix(th.warn, rx(255, 255, 255), 0.28), th.warn, th.warn
 	}
+	if face == connectFaceIdle && u.m.noticeActive() {
+		// 失败提示停留期间空闲按键保持灰色；任意按下首页后提示清除，
+		// connectFace 回到普通空闲态，下一帧自然恢复默认蓝色。
+		from, to, ring = rx(158, 164, 174), rx(118, 124, 136), rx(132, 138, 150)
+	}
 	clickable := (!u.m.working || u.m.connecting) && !u.m.cancelling
 	R := r
 	if u.m.hover == "connect" && clickable {
@@ -343,6 +418,10 @@ func (u *natUI) paintConnectButton(c *walk.Canvas, cx, cy, r float64) {
 	case connecting:
 		glowStr, period, amp = 0.14, 2.2, 0.05
 	}
+	if face == connectFaceConnecting {
+		// 连接中只保留稳定静态光晕，不再让正弦呼吸改变亮度。
+		glowStr, amp = 0.14, 0
+	}
 	if !light {
 		glowStr += 0.06
 	}
@@ -351,7 +430,7 @@ func (u *natUI) paintConnectButton(c *walk.Canvas, cx, cy, r float64) {
 
 	// Expanding hexagon pulses: two staggered while connecting, one slow once
 	// the tunnel is up. Scale + fade only, no rotation anywhere.
-	if connecting {
+	if motion {
 		for _, off := range []float64{0, 1.2} {
 			ph := math.Mod(t+off, 2.4) / 2.4
 			u.hexStroke(c, mix(base, ring, 0.42*(1-ph)),
@@ -367,7 +446,7 @@ func (u *natUI) paintConnectButton(c *walk.Canvas, cx, cy, r float64) {
 	u.glowAlpha(c, cx, cy+3, R+12, R+12, to, 0.16, R/(R+12))
 	u.hexStroke(c, mix(base, ring, 0.35), u.hexPoints(cx, cy, R*1.15, R*0.22), 1.6)
 	nodeA := 0.45
-	if connecting {
+	if motion {
 		nodeA = 0.3 + 0.55*(0.5+0.5*math.Sin(2*math.Pi*t/1.6))
 	} else if tunnelUp {
 		nodeA = 0.6
@@ -377,7 +456,7 @@ func (u *natUI) paintConnectButton(c *walk.Canvas, cx, cy, r float64) {
 	}
 	// Side brackets breathe while connecting, steady otherwise.
 	brkA := 0.35
-	if connecting {
+	if motion {
 		brkA = 0.35 + 0.6*(0.5+0.5*math.Sin(2*math.Pi*t/1.6))
 	} else if tunnelUp {
 		brkA = 0.6
@@ -396,7 +475,7 @@ func (u *natUI) paintConnectButton(c *walk.Canvas, cx, cy, r float64) {
 	}
 	u.softEllipse(c, mix(from, to, 0.28), rx(255, 255, 255), gx, cy-R*0.435, R*0.565, R*0.24, 0.32)
 	// Scan band sweeping down while connecting (translation, not rotation).
-	if connecting {
+	if motion {
 		ph := math.Mod(t, 2.2) / 2.2
 		e := ph * ph * (3 - 2*ph)
 		u.hexScan(c, main, from, to, cy, R, cy-R-30+e*(2*R+60), 30)
@@ -1476,6 +1555,9 @@ func (u *natUI) paintOpenVPNRegionDropdownSmall(c *walk.Canvas, x, y, w, h float
 		if pin := u.m.set.OpenVPNNode; pin != "" {
 			if n, ok := u.vpnNodeByID(pin); ok {
 				label = u.vpnCountryLabel(n.CountryShort) + " · " + u.vpnNodeSlot(n)
+				if openvpnTransportExperimental(n.transport()) {
+					label += " · UDP实验"
+				}
 			}
 		}
 	}
@@ -1502,10 +1584,24 @@ type vpnPopupRow struct {
 	node    vpnGateNode
 }
 
+func (u *natUI) vpnNodeTransportAllowed(n vpnGateNode) bool {
+	return openvpnTransportAllowed(n.transport(), u.m.set.OpenVPNExperimentalUDP)
+}
+
+// vpnVisibleCountries 在 UDP 实验关闭时按过滤后的 TCP 节点重新统计，避免标题
+// 仍显示包含隐藏 UDP 的总数。
+func (u *natUI) vpnVisibleCountries() []vpnGateCountry {
+	if u.m.set.OpenVPNExperimentalUDP {
+		return u.m.vpnCountries
+	}
+	return vpnGateCountries(filterVPNGateRelaysByTransport(u.m.vpnNodes, false))
+}
+
 func (u *natUI) vpnPopupRows() []vpnPopupRow {
-	rows := make([]vpnPopupRow, 0, 1+len(u.m.vpnCountries))
+	countries := u.vpnVisibleCountries()
+	rows := make([]vpnPopupRow, 0, 1+len(countries))
 	rows = append(rows, vpnPopupRow{kind: vpnRowAuto})
-	for _, co := range u.m.vpnCountries {
+	for _, co := range countries {
 		rows = append(rows, vpnPopupRow{kind: vpnRowCountry, cc: co.CC, country: co})
 		if !strings.EqualFold(u.m.vpnExpanded, co.CC) {
 			continue
@@ -1524,7 +1620,7 @@ func (u *natUI) vpnPopupRows() []vpnPopupRow {
 func (u *natUI) vpnNodesIn(cc string) []vpnGateNode {
 	var out []vpnGateNode
 	for _, n := range u.m.vpnNodes {
-		if strings.EqualFold(n.CountryShort, cc) {
+		if strings.EqualFold(n.CountryShort, cc) && u.vpnNodeTransportAllowed(n) {
 			out = append(out, u.withProbeResult(n))
 		}
 	}
@@ -1553,7 +1649,7 @@ func (u *natUI) withProbeResult(n vpnGateNode) vpnGateNode {
 
 func (u *natUI) vpnNodeByID(id string) (vpnGateNode, bool) {
 	for _, n := range u.m.vpnNodes {
-		if n.id() == id {
+		if n.id() == id && u.vpnNodeTransportAllowed(n) {
 			return n, true
 		}
 	}
@@ -1682,7 +1778,7 @@ func (u *natUI) paintVPNRegionPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 		headerH   = 36.0
 		progressH = 28.0 // 延迟测试按钮下方的进度行
 	)
-	empty := len(u.m.vpnCountries) == 0
+	empty := len(u.vpnVisibleCountries()) == 0
 	rows := u.vpnPopupRows()
 	visible := len(rows)
 	if visible > vpnRegionPopupRows {
@@ -1787,20 +1883,26 @@ func (u *natUI) vpnProbeProgressRow(c *walk.Canvas, x, y, w, h float64) {
 	}
 }
 
-// vpnPickerHeader 是出口地区弹窗的标题行：固定的「出口地区」标签，加两枚
-// 常驻按钮——「延迟测试」(vpnprobe) 与「刷新」(vpnrefresh)。弹窗宽度已放大
-// 到 440，两枚按钮并排各 76px、间隔 8px，与标题文字互不相交。
+// vpnPickerHeader 是出口地区弹窗的标题行：固定的「出口地区」标签，加
+// 「延迟测试」「刷新」「UDP实验:关/开」三枚按钮。UDP 默认关闭过滤器；打开
+// 后同时允许选择、测速和连接，适合明确需要测试 UDP over OpenVPN 的场景。
 func (u *natUI) vpnPickerHeader(c *walk.Canvas, x, y, w, h float64) {
 	const (
-		bw  = 76.0
-		bh  = 26.0
-		gap = 8.0
+		bw    = 76.0
+		fw    = 104.0
+		bh    = 26.0
+		gap   = 8.0
+		total = 2*bw + fw + 2*gap
 	)
-	// 标题给右侧两枚按钮让出空间：2*bw + gap + 左右各 16 padding。
-	u.txt(c, x+16, y+(h-20)/2, w-32-2*bw-gap-8, 20, tr("出口地区"), u.f.f10b, th.text)
+	// 标题给右侧三枚按钮让出空间，仍保留左右各 16 的设计留白。
+	u.txt(c, x+16, y+(h-20)/2, w-32-total-8, 20, tr("出口地区"), u.f.f10b, th.text)
 	by := y + (h-bh)/2
-	probeR := u.r(x+w-16-2*bw-gap, by, bw, bh)
-	refreshR := u.r(x+w-16-bw, by, bw, bh)
+	filterX := x + w - 16 - fw
+	refreshX := filterX - gap - bw
+	probeX := refreshX - gap - bw
+	filterR := u.r(filterX, by, fw, bh)
+	refreshR := u.r(refreshX, by, bw, bh)
+	probeR := u.r(probeX, by, bw, bh)
 
 	// 延迟测试：busy 时置灰并显示「测试中…」，同时不再注册热区（禁用），
 	// 与刷新按钮 busy 时的处理保持一致。
@@ -1832,6 +1934,18 @@ func (u *natUI) vpnPickerHeader(c *walk.Canvas, x, y, w, h float64) {
 	if !u.m.vpnPoolBusy {
 		u.addSpot("vpnrefresh", refreshR, true)
 	}
+
+	// UDP 实验过滤开关。关闭时标签明确写“关”，不把实验路径伪装成普通 TCP；
+	// 打开后用橙色强调风险，节点行仍显示“UDP实验”运输标记。
+	fLabel := tr("UDP实验:关")
+	fCol, fBg := th.dim, th.chip
+	if u.m.set.OpenVPNExperimentalUDP {
+		fLabel = tr("UDP实验:开")
+		fCol, fBg = th.warn, th.accentSoft
+	}
+	u.fillRound(c, fBg, filterR, ctrlRadius)
+	u.textC(c, fLabel, u.f.f9, fCol, filterR)
+	u.addSpot("vpnudp", filterR, true)
 }
 
 // vpnProbeCancelFn 保存当前在飞的测速取消函数。它只在 GUI 线程被读写
@@ -1849,7 +1963,7 @@ func (u *natUI) vpnProbeCandidates() ([]vpnGateNode, string) {
 	// 1) A pinned node wins: test exactly that one.
 	if id := u.m.set.OpenVPNNode; id != "" {
 		for i := range u.m.vpnNodes {
-			if u.m.vpnNodes[i].id() == id {
+			if u.m.vpnNodes[i].id() == id && u.vpnNodeTransportAllowed(u.m.vpnNodes[i]) {
 				return []vpnGateNode{u.m.vpnNodes[i]}, tr("指定节点")
 			}
 		}
@@ -1865,7 +1979,7 @@ func (u *natUI) vpnProbeCandidates() ([]vpnGateNode, string) {
 		nodes = u.vpnNodesIn(cc) // 已按延迟/测速排序
 	}
 	if len(nodes) == 0 {
-		nodes = append([]vpnGateNode(nil), u.m.vpnNodes...)
+		nodes = append([]vpnGateNode(nil), filterVPNGateRelaysByTransport(u.m.vpnNodes, u.m.set.OpenVPNExperimentalUDP)...)
 		sortVPNGateNodesByLatency(nodes)
 	}
 	// 3) Nothing selected = every node in the pool. Truncating here is what made
@@ -1908,7 +2022,7 @@ func (u *natUI) prepareProbeCarrier() (*probeCarrier, error) {
 	// once selected "IPv6 only" never found the cached endpoints: the probe then
 	// fell back to direct dials, where VPN Gate relays are unreachable, and a
 	// 46-node run reported 1/46 or 0/46.
-	if cs, ok := cachedScanFor(proto, scanFamilyV6()); ok {
+	if cs, ok := cachedScanFor(plainScanIdentity(proto, scanFamilyV6())); ok {
 		results = cs.Results
 	}
 	prefer := u.m.pin
@@ -2021,6 +2135,7 @@ func (u *natUI) runVPNProbe() {
 
 	cfg := DefaultProbeConfig() // Top 8 / 单节点 2MiB / 总 16MiB / 独立端口
 	cfg.Render = u.probeRenderConfig
+	cfg.AllowUDPExperimental = u.m.set.OpenVPNExperimentalUDP
 	cfg.Log = func(s string) {
 		u.sync(func() { u.addLog(s, false) })
 	}
@@ -2044,7 +2159,7 @@ func (u *natUI) runVPNProbe() {
 			// three seconds instead of spending the whole node budget on it.
 			Server: n.IP,
 			Port:   n.Port,
-			Proto:  n.Proto,
+			Proto:  n.transport(),
 		})
 	}
 	// Snapshot the mode before leaving the GUI thread: settings can be edited
@@ -2225,7 +2340,7 @@ func vpnNodeRowColumns(x, w float64) vpnRowCols {
 		colCheck = 22.0
 		colSpeed = 78.0
 		colLat   = 66.0
-		colProto = 36.0
+		colProto = 56.0
 		gap      = 8.0
 		startX   = 34.0
 		margin   = 10.0
@@ -2264,15 +2379,17 @@ func (u *natUI) vpnNodePopupRow(c *walk.Canvas, x, y, w, h float64, n vpnGateNod
 	// Slot name, coloured by class; the class word is inside the name.
 	u.txt(c, g.nameX, y+(h-20)/2, g.nameW, 20, u.vpnNodeSlot(n), u.f.f10, u.vpnClassColor(n.classKey()))
 
-	// Transport chip. Colour, not just text: a udp relay is the one that dies
-	// behind a throttling middlebox, so it is worth noticing at a glance.
+	// 运输标签：UDP 在当前上游源码中有实现，但本客户端尚未完成真实网络验收，
+	// 因此只有打开实验开关后才显示，并用橙色直接标明“UDP实验”。
 	chipBg := th.accentSoft
-	if n.transport() == "udp" {
+	chipLabel, chipCol := strings.ToUpper(n.transport()), th.dim
+	if openvpnTransportExperimental(n.transport()) {
 		chipBg = th.line
+		chipLabel, chipCol = tr("UDP实验"), th.warn
 	}
 	chipR := u.r(g.protoX, y+(h-18)/2, g.protoW, 18)
 	u.fillRound(c, chipBg, chipR, 4)
-	u.textC(c, strings.ToUpper(n.transport()), u.f.f8, th.dim, chipR)
+	u.textC(c, chipLabel, u.f.f8, chipCol, chipR)
 
 	latCol := th.faint
 	switch n.ProbeState {
