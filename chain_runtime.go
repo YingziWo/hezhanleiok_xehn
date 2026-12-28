@@ -42,7 +42,7 @@ func resolveChainOptions(ctx context.Context, opts *options, label string) error
 	if plan.OuterEndpoint == "" {
 		stageMsg(fmt.Sprintf("[%s] 选择外层端点…", label))
 		if plan.UserProto == chainProtoWWARP {
-			if _, ok := cachedScanFor(plan.OuterProto, scanFamilyV6()); !ok {
+			if _, ok := cachedScanFor(plainScanIdentity(plan.OuterProto, scanFamilyV6())); !ok {
 				stageMsg(fmt.Sprintf("[%s] 外层端点无缓存，先扫描外层（约 1-2 分钟）…", label))
 			}
 		}
