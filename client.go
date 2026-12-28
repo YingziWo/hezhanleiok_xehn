@@ -255,6 +255,7 @@ type clientState struct {
 	APIPort         int    `json:"api_port"`
 	CorePID         int    `json:"core_pid,omitempty"`
 	TUN             bool   `json:"tun"`
+	TunDevice       string `json:"tun_device,omitempty"`
 	AllowLan        bool   `json:"allow_lan,omitempty"`
 	Family          string `json:"family,omitempty"`
 	StartedAt       string `json:"started_at,omitempty"`
@@ -460,65 +461,165 @@ type cachedEndpoint struct {
 	Working   bool    `json:"working"`
 }
 
+const scanCacheVersion = 2
+
+// cachedScan 是扫描缓存记录。v2 把用户选择的协议、实际外层、实际内层和
+// 扫描地址族全部写入记录；读取时必须与请求身份逐项一致，不能只信缓存键
+// 或旧的 proto 别名。旧版记录没有 version 与三维协议字段，会自然判为失效。
 type cachedScan struct {
-	Proto   string           `json:"proto"`
-	IPv6    bool             `json:"ipv6"`
-	At      time.Time        `json:"at"`
-	Results []cachedEndpoint `json:"results"`
+	Version    int              `json:"version"`
+	Proto      string           `json:"proto"`
+	UserProto  string           `json:"user_proto"`
+	OuterProto string           `json:"outer_proto"`
+	InnerProto string           `json:"inner_proto"`
+	IPv6       bool             `json:"ipv6"`
+	At         time.Time        `json:"at"`
+	Results    []cachedEndpoint `json:"results"`
 }
 
-func scanCacheKey(proto string, ipv6 bool) string {
+// scanCacheIdentity 唯一标识一次扫描的协议组合。普通协议只有 UserProto；
+// 首类嵌套协议保存用户协议名；旧式 -through 则保留命令实际使用的承运协议
+// 作为 UserProto，同时记录外层与内层，避免和 GUI 的 GOOL 缓存混用。
+type scanCacheIdentity struct {
+	UserProto  string
+	OuterProto string
+	InnerProto string
+	IPv6       bool
+}
+
+func plainScanIdentity(proto string, ipv6 bool) scanCacheIdentity {
+	return scanCacheIdentity{UserProto: proto, IPv6: ipv6}
+}
+
+func normalizeScanIdentity(id scanCacheIdentity) scanCacheIdentity {
+	switch id.UserProto {
+	case protoMASQUEMASQUE:
+		// 两层固定为 MASQUE，界面上的遗留默认值不能改变缓存身份。
+		id.OuterProto = protoMASQUE
+		id.InnerProto = protoMASQUE
+	case protoWWarp:
+		if id.OuterProto == "" {
+			id.OuterProto = protoWG
+		}
+	}
+	return id
+}
+
+// scanIntentIdentity 根据界面或命令意图构造缓存身份。普通协议忽略
+// outer/inner 参数；GOOL 与 MASQUE in MASQUE 按规范拓扑消歧。
+func scanIntentIdentity(user, outer, inner string, ipv6 bool) scanCacheIdentity {
+	if protoChained(user) {
+		return normalizeScanIdentity(scanCacheIdentity{
+			UserProto: user, OuterProto: outer, InnerProto: inner, IPv6: ipv6,
+		})
+	}
+	return plainScanIdentity(user, ipv6)
+}
+
+// scanIdentityForOptions 在扫描入口提取真实身份。链已解析时 opts.proto 已是
+// 实际承运的外层协议，因此嵌套身份必须取它而不是 opts.sessionProto；普通
+// -through 没有首类用户协议，也按同一三维模型保存，保证不会落入普通缓存。
+func scanIdentityForOptions(opts options, ipv6 bool) scanCacheIdentity {
+	user := opts.sessionProto
+	if user == "" {
+		user = opts.proto
+	}
+	if opts.through != "" {
+		if protoChained(user) {
+			return normalizeScanIdentity(scanCacheIdentity{
+				UserProto: user, OuterProto: opts.proto, InnerProto: opts.innerProto, IPv6: ipv6,
+			})
+		}
+		return scanCacheIdentity{
+			UserProto: user, OuterProto: opts.proto, InnerProto: opts.innerProto, IPv6: ipv6,
+		}
+	}
+	if protoChained(user) {
+		return normalizeScanIdentity(scanCacheIdentity{
+			UserProto: user, OuterProto: opts.outerProto, InnerProto: opts.innerProto, IPv6: ipv6,
+		})
+	}
+	return plainScanIdentity(user, ipv6)
+}
+
+func scanCacheKey(id scanCacheIdentity) string {
+	id = normalizeScanIdentity(id)
+	outer, inner := id.OuterProto, id.InnerProto
+	if outer == "" {
+		outer = "none"
+	}
+	if inner == "" {
+		inner = "none"
+	}
 	fam := "v4"
-	if ipv6 {
+	if id.IPv6 {
 		fam = "v6"
 	}
-	return "scan-" + proto + "-" + fam
+	return fmt.Sprintf("scan-v%d-user-%s-outer-%s-inner-%s-%s", scanCacheVersion, id.UserProto, outer, inner, fam)
 }
 
-// scanKeyFor is the cache identity of a scan: the plain protocol for ordinary
-// runs, but "wwarp" for any chained scan (-through set), because the numbers
-// mean something different there — endpoints measured from inside the outer
-// tunnel, not from the host. Sharing one key would let a chained scan overwrite
-// the plain cache (and a plain connect then dial endpoints it never measured
-// the way it uses them).
-func scanKeyFor(opts options) string {
-	if opts.through != "" {
-		return protoWWarp
+func newCachedScan(id scanCacheIdentity, results []cachedEndpoint, at time.Time) cachedScan {
+	id = normalizeScanIdentity(id)
+	return cachedScan{
+		Version: scanCacheVersion, Proto: id.UserProto, UserProto: id.UserProto,
+		OuterProto: id.OuterProto, InnerProto: id.InnerProto, IPv6: id.IPv6,
+		At: at, Results: results,
 	}
-	return opts.proto
 }
 
-// runCachedScan returns endpoints from a fresh cache, or scans and caches them.
-// The returned run is the run the *connect config* renders: the inner protocol
-// for a chain (the outer half comes from the `outer` nest), the protocol
-// itself otherwise.
+func (cs cachedScan) matchesScanIdentity(id scanCacheIdentity) bool {
+	id = normalizeScanIdentity(id)
+	return cs.Version == scanCacheVersion &&
+		cs.Proto == id.UserProto && cs.UserProto == id.UserProto &&
+		cs.OuterProto == id.OuterProto && cs.InnerProto == id.InnerProto &&
+		cs.IPv6 == id.IPv6
+}
+
+// loadCachedScan 同时核对缓存键和记录内的协议元数据。这样即使旧格式、
+// 被旧版本覆盖的键或人工改错的文件仍留在磁盘上，也绝不会被当作当前组合命中。
+func loadCachedScan(store *cache.Store, id scanCacheIdentity) (cachedScan, bool) {
+	raw, ok := store.Get(scanCacheKey(id))
+	if !ok {
+		return cachedScan{}, false
+	}
+	var cs cachedScan
+	if json.Unmarshal(raw, &cs) != nil || !cs.matchesScanIdentity(id) {
+		return cachedScan{}, false
+	}
+	return cs, true
+}
+
+func putCachedScan(store *cache.Store, id scanCacheIdentity, cs cachedScan) {
+	if raw, err := json.Marshal(cs); err == nil {
+		_ = store.Put(scanCacheKey(id), raw)
+	}
+}
+
+// runCachedScan 优先读取与当前协议组合完全一致的新鲜缓存，否则重新扫描并
+// 写入 v2 记录。返回值中的 protoRun 是连接配置实际渲染的内层协议；外层由
+// 独立的 outer nest 描述。
 func runCachedScan(ctx context.Context, opts options) ([]cachedEndpoint, protoRun, error) {
 	endpointRankMode = normalizeRank(opts.endpointRank)
 	store, err := cache.Open(cache.Options{TTL: scanTTL})
 	if err != nil {
 		return nil, protoRun{}, err
 	}
-	key := scanCacheKey(scanKeyFor(opts), scanFamilyV6())
+	id := scanIdentityForOptions(opts, scanFamilyV6())
 	if !opts.scanNow {
-		if raw, ok := store.Get(key); ok {
-			var cs cachedScan
-			if json.Unmarshal(raw, &cs) == nil {
-				if opts.through != "" {
-					stageMsg(fmt.Sprintf("[%s] 使用缓存端点（%d 个，扫描于 %s）",
-						protoLabel(opts.proto), len(cs.Results), cs.At.Format("01-02 15:04")))
-					return cs.Results, mustParseProto(opts.innerProto), nil
-				}
-				if cs.Proto == opts.proto {
-					stageMsg(fmt.Sprintf("[%s] 使用缓存端点（%d 个，扫描于 %s）",
-						protoLabel(opts.proto), len(cs.Results), cs.At.Format("01-02 15:04")))
-					run := mustParseProto(opts.proto)
-					ranked, changed := rankEndpointsBySpeed(ctx, opts, run, cs.Results)
-					if changed {
-						writeSpeedCache(opts, ranked)
-					}
-					return ranked, run, nil
-				}
+		if cs, ok := loadCachedScan(store, id); ok {
+			if opts.through != "" {
+				stageMsg(fmt.Sprintf("[%s] 使用缓存端点（%d 个，扫描于 %s）",
+					protoLabel(id.UserProto), len(cs.Results), cs.At.Format("01-02 15:04")))
+				return cs.Results, mustParseProto(opts.innerProto), nil
 			}
+			stageMsg(fmt.Sprintf("[%s] 使用缓存端点（%d 个，扫描于 %s）",
+				protoLabel(opts.proto), len(cs.Results), cs.At.Format("01-02 15:04")))
+			run := mustParseProto(opts.proto)
+			ranked, changed := rankEndpointsBySpeed(ctx, opts, run, cs.Results)
+			if changed {
+				writeSpeedCache(opts, ranked)
+			}
+			return ranked, run, nil
 		}
 	}
 
@@ -528,12 +629,7 @@ func runCachedScan(ctx context.Context, opts options) ([]cachedEndpoint, protoRu
 	}
 	results, _ = rankEndpointsBySpeed(ctx, opts, run, results)
 	stageMsg(fmt.Sprintf("[%s] 端点扫描完成（%d 个结果）", protoLabel(opts.proto), len(results)))
-	// The cache's Proto records the user-facing protocol the scan ran under
-	// ("wwarp" for chains) so a later read can tell the two apart.
-	cs := cachedScan{Proto: scanKeyFor(opts), IPv6: scanFamilyV6(), At: time.Now(), Results: results}
-	if raw, err := json.Marshal(cs); err == nil {
-		_ = store.Put(key, raw)
-	}
+	putCachedScan(store, id, newCachedScan(id, results, time.Now()))
 	return results, run, nil
 }
 
@@ -690,18 +786,15 @@ func sortCachedByRank(results []cachedEndpoint) {
 	})
 }
 
-// writeSpeedCache persists freshly measured throughput back into the scan cache
-// so later connects reuse it instead of re-probing. The TTL refresh is intended:
-// a speed number is only worth keeping while it is recent.
+// writeSpeedCache 把刚测得的吞吐写回同一组合的扫描缓存，避免后续连接反复
+// 测速；同时刷新时间戳，因为吞吐只在足够新鲜时才有参考价值。
 func writeSpeedCache(opts options, results []cachedEndpoint) {
 	store, err := cache.Open(cache.Options{TTL: scanTTL})
 	if err != nil {
 		return
 	}
-	cs := cachedScan{Proto: scanKeyFor(opts), IPv6: scanFamilyV6(), At: time.Now(), Results: results}
-	if raw, err := json.Marshal(cs); err == nil {
-		_ = store.Put(scanCacheKey(scanKeyFor(opts), scanFamilyV6()), raw)
-	}
+	id := scanIdentityForOptions(opts, scanFamilyV6())
+	putCachedScan(store, id, newCachedScan(id, results, time.Now()))
 }
 
 // ---------------------------------------------------------------------------
@@ -2502,21 +2595,14 @@ func pickForced(results []cachedEndpoint, addr string) (cachedEndpoint, bool) {
 	return cachedEndpoint{}, false
 }
 
-// cachedScanFor returns the stored scan for proto, when one exists and is fresh.
-func cachedScanFor(proto string, ipv6 bool) (cachedScan, bool) {
+// cachedScanFor 只在缓存键与记录内元数据都匹配 id 时返回命中；旧格式会
+// 返回 false，由调用方重新扫描并写入 v2 记录。
+func cachedScanFor(id scanCacheIdentity) (cachedScan, bool) {
 	store, err := cache.Open(cache.Options{TTL: scanTTL})
 	if err != nil {
 		return cachedScan{}, false
 	}
-	raw, ok := store.Get(scanCacheKey(proto, ipv6))
-	if !ok {
-		return cachedScan{}, false
-	}
-	var cs cachedScan
-	if json.Unmarshal(raw, &cs) != nil {
-		return cachedScan{}, false
-	}
-	return cs, true
+	return loadCachedScan(store, id)
 }
 
 // endpointRankMode selects how pickBest orders working endpoints. It mirrors
