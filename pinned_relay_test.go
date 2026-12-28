@@ -100,23 +100,33 @@ func TestPinnedRelayRecordIsValidJSON(t *testing.T) {
 	}
 }
 
-// TestUDPRelaysAreDemoted pins the measured transport limit: a relay whose
-// profile asks for UDP transport never links (3/3 measured, each burning the
-// full 32s window), so it must not take a slot ahead of a TCP relay. It stays in
-// the list — a core that learns UDP should still find it.
+// TestUDPRelaysAreDemoted 固定当前的风险边界：上游 mihomo 源码已有 OpenVPN
+// UDP 路径，但历史实网握手失败且尚未重新验收，因此默认过滤器移除 UDP；只有
+// 明确开启实验开关后才保留并排在 TCP 后面，固定 UDP 节点可保持用户指定位置。
 func TestUDPRelaysAreDemoted(t *testing.T) {
 	udp := sampleRelay("jp-9.9.9.9-1912")
+	udp.Proto = "udp"
 	udp.Profile = "client\nproto udp\nremote 9.9.9.9 1912\n"
 	tcp := sampleRelay("jp-1.2.3.4-443")
+	tcp.Proto = "tcp"
 	got := demoteUDPRelays([]vpnGateNode{udp, tcp}, "")
 	if len(got) != 2 || got[0].id() != tcp.id() {
 		t.Fatalf("UDP relay was not demoted: %v", idsOf(got))
 	}
-	if !openvpnTransportSupported(ovpnProtoOf(tcp)) {
-		t.Fatal("a TCP profile must be supported")
+	if openvpnTransportExperimental(ovpnProtoOf(tcp)) {
+		t.Fatal("TCP profile must not be marked experimental UDP")
 	}
-	if openvpnTransportSupported(ovpnProtoOf(udp)) {
-		t.Fatal("a UDP profile must not be reported as supported")
+	if !openvpnTransportExperimental(ovpnProtoOf(udp)) {
+		t.Fatal("UDP profile must be classified as experimental")
+	}
+	if openvpnTransportAllowed("udp", false) || !openvpnTransportAllowed("udp", true) {
+		t.Fatal("UDP must stay disabled by default and require explicit opt-in")
+	}
+	if got := filterVPNGateRelaysByTransport([]vpnGateNode{udp, tcp}, false); len(got) != 1 || got[0].id() != tcp.id() {
+		t.Fatalf("默认过滤器应仅保留 TCP：%v", idsOf(got))
+	}
+	if got := filterVPNGateRelaysByTransport([]vpnGateNode{udp, tcp}, true); len(got) != 2 {
+		t.Fatalf("UDP 实验开启后应保留两类节点：%v", idsOf(got))
 	}
 	// A pin is exempt: the connect reports it instead of quietly moving on.
 	got = demoteUDPRelays([]vpnGateNode{udp, tcp}, udp.id())
