@@ -12,8 +12,8 @@ import (
 	"github.com/xhwarp/warp-client/internal/cache"
 )
 
-// TestCachedScanRoundTrip seeds a scan through the real cache.Store, reloads it,
-// and confirms pickBest + the list projection read it back unchanged.
+// TestCachedScanRoundTrip 通过真实缓存存储写入并重新打开扫描结果，
+// 确认 v2 身份元数据、pickBest 与列表投影保持原样。
 func TestCachedScanRoundTrip(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("WARP_CLIENT_HOME", home)
@@ -28,18 +28,15 @@ func TestCachedScanRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
-	cs := cachedScan{Proto: "awg", IPv6: false, At: time.Now(), Results: endpoints}
-	raw, _ := json.Marshal(cs)
-	if err := store.Put(scanCacheKey("awg", false), raw); err != nil {
-		t.Fatalf("put: %v", err)
-	}
+	id := plainScanIdentity(protoAWG, false)
+	putCachedScan(store, id, newCachedScan(id, endpoints, time.Now()))
 
 	// Reload the store exactly the way runCachedScan does.
 	store2, err := cache.Open(cache.Options{Path: filepath.Join(home, "cache.json"), TTL: time.Hour})
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
-	got, ok := store2.Get(scanCacheKey("awg", false))
+	got, ok := store2.Get(scanCacheKey(id))
 	if !ok {
 		t.Fatal("cache miss after reload")
 	}
