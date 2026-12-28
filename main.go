@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -223,11 +222,9 @@ func runScanCmd(ctx context.Context, opts options) error {
 	if opts.through == "" {
 		if ces := projectCacheEndpoints(ph); len(ces) > 0 {
 			if store, err := cache.Open(cache.Options{TTL: scanTTL}); err == nil {
-				cs := cachedScan{Proto: opts.proto, IPv6: scanFamilyV6(), At: time.Now(), Results: ces}
-				if raw, err := json.Marshal(cs); err == nil {
-					_ = store.Put(scanCacheKey(opts.proto, scanFamilyV6()), raw)
-					fmt.Fprintln(os.Stderr, errPal.dim(fmt.Sprintf("cached %d working endpoint(s) for later connects", len(ces))))
-				}
+				id := plainScanIdentity(opts.proto, scanFamilyV6())
+				putCachedScan(store, id, newCachedScan(id, ces, time.Now()))
+				fmt.Fprintln(os.Stderr, errPal.dim(fmt.Sprintf("cached %d working endpoint(s) for later connects", len(ces))))
 			}
 		}
 	}
@@ -560,7 +557,7 @@ func runScan(ctx context.Context, opts options, run protoRun, ips []netip.Addr, 
 			if len(ips) > 0 && ips[0].Is6() {
 				return phaseResult{}, fmt.Errorf("IPv6 下没有任何 WARP 端口可达：当前网络无法直连 Cloudflare 的 IPv6 端点（2606:4700:d0::/48）。这是网络限制，不是客户端故障")
 			}
-			return phaseResult{}, fmt.Errorf("no reachable WARP port")
+			return phaseResult{}, fmt.Errorf("%w: no reachable WARP port", errNoEndpointResource)
 		}
 		warpPorts = open
 	}
