@@ -42,3 +42,10 @@ func (m *natModel) displayedExitSelection() exitSelection {
 	}
 	return exitSelectionFromFlags(m.openvpn, m.psiphon)
 }
+
+// displayedVolunteerExitRisk 只在首页计时阶段实际展示 VPN Gate 出口时
+// 返回 true。稳定态听 state，切换中听新目标；裸 WARP 和 Psiphon 不显示
+// VPN Gate 的志愿者中继隐私提示。
+func (m *natModel) displayedVolunteerExitRisk() bool {
+	return m != nil && m.displayedExitSelection() == exitSelectionOpenVPN
+}
