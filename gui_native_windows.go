@@ -46,7 +46,7 @@ const guiNativeAvailable = true
 // related instead of hand-sized.
 type fonts struct {
 	f8, f9, f10, f10b, f11b, f12b, f12, f13, f13b, f15, f15b, f16b, f17b, f18b, f22b, f25b, f30b *walk.Font
-	fmono, fmonoL                                                                                *walk.Font
+	fmono, fmonoTiny, fmonoS, fmonoM, fmonoL                                                     *walk.Font
 }
 
 // fontSpec is one face of the ramp: where to store it, its family and its size
@@ -122,6 +122,9 @@ type natModel struct {
 	connectAt time.Time
 	working   bool // true while a connect/disconnect goroutine is in flight
 	connected bool
+	// notice 是连接失败后停留在首页按钮下方的一次性提示；不改历史日志，
+	// 任意鼠标按下即清除并恢复蓝色空闲按钮。
+	notice    homeNotice
 	status    clientState
 	latency   int64 // live delay ms: through the tunnel, or direct when idle
 	samples   []int64
@@ -163,6 +166,7 @@ type natModel struct {
 	coreBusy      bool
 	coreVersion   string          // parsed from `mihomo -v` by the capability probe
 	capab         map[string]bool // protocol → core can parse its config
+	psiphonProbe  psiphonProbeResult
 
 	proxyBlocker   string // security suite detected while ProxyWarn is set (banner hint)
 	blockerChecked bool   // DetectProxyBlocker ran once (touched only by statusLoop)
@@ -215,13 +219,6 @@ type natModel struct {
 	updTime    time.Time
 	updBusy    bool
 	updNote    string
-
-	// Remote control: this install's code lives in the settings file, and
-	// control is the last verdict read from the published stop list. The
-	// verdict is cached on disk, so a restart cannot quietly put a stopped
-	// client back into service while the network is unreachable.
-	control     controlState
-	controlBusy bool
 
 	// geoBusy is true while the geo databases the bypass preset needs are
 	// downloading, so a second click cannot start a second transfer.
@@ -310,11 +307,6 @@ type natUI struct {
 	// candidate - and two repairs at once means two sets of core kills,
 	// state writes and proxy changes interleaved on one session.
 	repairing atomic.Bool
-
-	// controlChecking serialises the remote-control check: the periodic loop
-	// and the About page's button can fire at the same moment, and two checks
-	// racing on one cached verdict would let the slower (stale) answer win.
-	controlChecking atomic.Bool
 
 	// rescanBusy keeps a burst of clicks on the refresh button (or a click
 	// landing while the frame is redrawn) from starting several 1-2 minute
@@ -548,19 +540,6 @@ func runNativeGUI(ctx context.Context, _ options) error {
 	u.m.set.AutoStart = autoStartEnabled()
 	u.syncSessionFromSettings()
 
-	// Every install carries a control code from its first run: it is what the
-	// published stop list matches against, so it has to exist before the first
-	// check. Minting it here (not in the settings page) means a client that
-	// never opens Settings still reports an identity.
-	if u.m.set.ensureControlCode() {
-		if err := saveSettings(u.m.set); err != nil {
-			u.addLog(tr("设置保存失败: ")+err.Error(), true)
-		}
-	}
-	// The cached verdict is applied before any network call: a client stopped
-	// last run stays stopped even when this run starts offline.
-	u.m.control = loadControlState()
-	u.m.control.Code = u.m.set.ControlCode
 	u.applyTheme()
 	u.applyLang()
 
@@ -584,7 +563,10 @@ func runNativeGUI(ctx context.Context, _ options) error {
 		{&u.f.f22b, uiFont, 18, walk.FontBold}, // display, large
 		{&u.f.f25b, uiFont, 20, walk.FontBold}, // hero
 		{&u.f.f30b, uiFont, 24, walk.FontBold}, // hero, large
+		{&u.f.fmonoTiny, "Consolas", 9, 0},
 		{&u.f.fmono, "Consolas", 10, 0},
+		{&u.f.fmonoS, "Consolas", 11, 0},
+		{&u.f.fmonoM, "Consolas", 13, 0},
 		{&u.f.fmonoL, "Consolas", 16, 0},
 	}
 	if err := u.rebuildFonts(1); err != nil {
@@ -630,6 +612,7 @@ func runNativeGUI(ctx context.Context, _ options) error {
 	go u.spinLoop()
 	go u.guardLogLoop()
 	go u.probeCore()          // stats the core, asks it which protocols it can parse
+	go u.probePsiphon()       // 预检 sidecar、官方配置与 Windows 代码完整性策略
 	go u.startGeoAutoUpdate() // periodic ruleset refresh, silent unless it changes
 	u.reloadEndpoints(false)  // fast cache read on the (main) GUI goroutine
 	// Pool refresh and latency tests are MANUAL ONLY now. Startup only reads an
@@ -682,13 +665,6 @@ func runNativeGUI(ctx context.Context, _ options) error {
 	// The licence reminder comes first: it is a condition of using this build,
 	// and it must not be buried under an auto-connect pipeline or a scan.
 	u.showStartupNotice()
-	if u.m.control.Stopped {
-		u.controlStoppedDialog()
-	}
-	// Check once now (the cached verdict may be hours old), then keep checking
-	// for as long as the window lives.
-	u.startControlCheck(false)
-	go u.controlLoop()
 	// Watch the thread the user actually feels. Both probes are passive: the
 	// frame counter rides on paint, the round-trip probe waits from another
 	// goroutine. Nothing is logged until something is actually slow.
@@ -1190,70 +1166,6 @@ func enableDPIAwareness() {
 // Workers
 // ---------------------------------------------------------------------------
 
-// controlLoop re-reads the published stop list while the window is open: a
-// session running when its code gets stopped is torn down on the next tick,
-// not on the next restart.
-func (u *natUI) controlLoop() {
-	t := time.NewTicker(controlCheckEvery)
-	defer t.Stop()
-	for {
-		select {
-		case <-u.ctx.Done():
-			return
-		case <-t.C:
-			u.sync(func() { u.startControlCheck(false) })
-		}
-	}
-}
-
-// startControlCheck runs on the GUI thread: it touches the model, then hands
-// the fetch to a worker that reports back through sync. manual is the About
-// page's button — only a manual check reports an unreachable list, because a
-// periodic one saying "still offline" every quarter hour is just noise.
-func (u *natUI) startControlCheck(manual bool) {
-	if !u.controlChecking.CompareAndSwap(false, true) {
-		return
-	}
-	u.m.controlBusy = true
-	u.invalidate()
-	code := u.m.set.ControlCode
-	prev := u.m.control
-	go func() {
-		st := evaluateControl(u.ctx, code, prev)
-		u.sync(func() {
-			u.controlChecking.Store(false)
-			u.m.controlBusy = false
-			wasStopped := u.m.control.Stopped
-			u.m.control = st
-			if err := saveControlState(st); err != nil {
-				u.addLog(tr("远程控制状态保存失败")+": "+err.Error(), true)
-			}
-			switch {
-			case st.Stopped && !wasStopped:
-				u.addLog(tr("远程控制：本机控制码已被停用"), true)
-				if u.m.connected && !u.m.working {
-					u.doDisconnect()
-				}
-				u.controlStoppedDialog()
-			case st.Stopped:
-				// Already known: keep a live session down, but do not repeat
-				// the dialog on every tick.
-				if u.m.connected && !u.m.working {
-					u.doDisconnect()
-				}
-				if manual {
-					u.controlStoppedDialog()
-				}
-			case manual && !st.Reached:
-				u.addLog(tr("远程控制：停用名单不可达（网络受限），沿用上次结果"), true)
-			case manual:
-				u.addLog(tr("远程控制：控制码正常"), false)
-			}
-			u.invalidate()
-		})
-	}()
-}
-
 // guardLogLoop mirrors the detached health guard's findings into the log panel.
 // The guard is a separate process whose stderr lands in xehn.log, not in this
 // window's in-memory log; without this mirror a guard-driven repair or give-up
@@ -1373,6 +1285,7 @@ func (u *natUI) statusLoop() {
 			st.InnerProto = ""
 			st.OuterEndpoint = ""
 			st.OuterAutoPicked = false
+			st.TunDevice = ""
 			st.ExitIP, st.ExitIPv6, st.Country, st.Colo, st.NodeCity = "", "", "", "", ""
 			st.CorePID, st.PsiphonPID = 0, 0
 			_ = saveState(st)
@@ -1382,6 +1295,7 @@ func (u *natUI) statusLoop() {
 	defer t.Stop()
 	var blocker string
 	localTick := 0
+	var lastDNSGuardCheck time.Time
 	var lip, lcc, lcity string
 	// Consecutive failed tunnel probes. An endpoint DPI tears down
 	// mid-session leaves a Connected light over a dark tunnel — the exact
@@ -1400,6 +1314,20 @@ func (u *natUI) statusLoop() {
 		st, err := loadState()
 		if err != nil {
 			st = clientState{}
+		}
+		// RA/RDNSS 可能在本程序完成首次守护后重新下发 IPv6 解析器。这里只做
+		// 低频只读复核（最多每 30 秒一次，且只在本程序拥有完整接管时），不
+		// 增加常驻线程或反复改网卡；发现残留就保持降级告警直到重连/断开。
+		dnsLeakMsg := ""
+		if st.Connected && st.CaptureReady && st.TUN && st.TunDevice != "" &&
+			time.Since(lastDNSGuardCheck) >= 30*time.Second {
+			lastDNSGuardCheck = time.Now()
+			if leaks := core.LeakyIPv6Resolvers(st.TunDevice); len(leaks) > 0 {
+				dnsLeakMsg = "DNS 守护出现残留：" + strings.Join(leaks, "，")
+				st.CaptureReady = false
+				st.CaptureWarn = "DNS 守护未完全生效：" + dnsLeakMsg
+				_ = saveState(st)
+			}
 		}
 		// The proxy-blocked banner names the usual suspect once, off the GUI
 		// thread; the result outlives the loop variable.
@@ -1446,7 +1374,7 @@ func (u *natUI) statusLoop() {
 			} else {
 				tunnelFails++
 			}
-			if d, err := core.ProxyDelay(st.APIPort, "WARP", "http://www.gstatic.com/generate_204"); err == nil {
+			if d, err := core.ProxyDelay(st.APIPort, latencyProxyGroup(st), "http://www.gstatic.com/generate_204"); err == nil {
 				lat = d
 			}
 			// The live rate comes from differencing the core's cumulative
@@ -1574,6 +1502,9 @@ func (u *natUI) statusLoop() {
 			}
 			st.ExitIP, st.ExitIPv6, st.Country, st.Colo, st.NodeCity = exIP, exIPv6, cc, colo, city
 			u.m.status = st
+			if dnsLeakMsg != "" {
+				u.addLog(dnsLeakMsg, true)
+			}
 			u.m.proxyBlocker = blocker
 			// Keep watching the host proxy for the whole session. Another client
 			// (v2rayN rewrites WinINET on its own timer) can take it away minutes
@@ -1697,16 +1628,10 @@ func (u *natUI) spinLoop() {
 				if hidden {
 					return
 				}
-				// Only the key itself animates; the cards, the rail and the
-				// wallpaper are unchanged from the frame already on screen.
-				// Invalidating the whole window 60 times a second made every
-				// click wait behind a full repaint, which is the "cursor turns
-				// into a spinning ring" report. Ask for the key's box instead,
-				// and fall back to a full frame whenever that box is unknown.
-				// 30fps, not 60: the key breathes on a 2-4s cycle and the pulse
-				// rings expand over 2.4s, so half the frames are indistinguishable
-				// while the CPU cost of the animation halves.
-				if u.m.spin%2 != 0 {
+				// 连接中采用静态按钮，只按秒刷新经过时间。原 30fps 局部/全量
+				// 混合重绘在核心日志并发刷新时会出现小方块、按钮、文字交替
+				// 闪烁；去掉高频帧和动态装饰后，日志写入不再影响按钮外观。
+				if u.m.spin%62 != 0 {
 					return
 				}
 				if u.invalidateKeyBox() {
@@ -1765,12 +1690,22 @@ func (u *natUI) reloadEndpoints(force bool) {
 			}
 			defer u.rescanBusy.Store(false)
 			opts := defaultConnectOptions(proto, false, true)
-			if proto == protoWWarp {
-				// Mirror runConnectCmd's chain normalisation: a wwarp scan is
-				// the inner scan through an auto-picked outer endpoint, never
-				// a scan of "wwarp" as a wire protocol.
+			// 手动重扫也必须保留用户最初选择的协议名；后续链解析会把
+			// opts.proto 改成实际承运协议，若这里仍为空就会把组合身份丢掉。
+			opts.sessionProto = proto
+			if protoChained(proto) {
 				opts.outerProto = outer
 				opts.innerProto = inner
+				plan, planErr := normalizeChainPlan(chainPlanFromOptions(opts))
+				if planErr != nil {
+					u.sync(func() {
+						u.addLog("协议组合无效: "+planErr.Error(), true)
+						u.invalidate()
+					})
+					return
+				}
+				opts.outerProto = plan.OuterProto
+				opts.innerProto = plan.InnerProto
 				if err := ensureAccount(u.ctx, opts); err != nil {
 					u.sync(func() {
 						u.addLog("账号加载失败: "+err.Error(), true)
@@ -1778,7 +1713,8 @@ func (u *natUI) reloadEndpoints(force bool) {
 					})
 					return
 				}
-				u.sync(func() { u.addLog("[WARP-in-WARP] 选择外层端点…", false) })
+				label := protoLabel(proto)
+				u.sync(func() { u.addLog("["+label+"] 选择外层端点…", false) })
 				endpoint, err := pickOuterEndpoint(u.ctx, opts)
 				if err != nil {
 					u.sync(func() {
@@ -1788,9 +1724,9 @@ func (u *natUI) reloadEndpoints(force bool) {
 					return
 				}
 				opts.through = endpoint
-				opts.proto = opts.outerProto
+				opts.proto = plan.effectiveProto()
 				u.sync(func() {
-					u.addLog(fmt.Sprintf("[WARP-in-WARP] 外层端点 %s，扫描内层端点…", endpoint), false)
+					u.addLog(fmt.Sprintf("[%s] 外层端点 %s，扫描内层端点…", label, endpoint), false)
 				})
 			}
 			u.sync(func() { u.addLog("重新扫描 WARP 端点（可能需要 1-2 分钟）…", false) })
@@ -1801,13 +1737,13 @@ func (u *natUI) reloadEndpoints(force bool) {
 				} else {
 					u.addLog("扫描完成", false)
 				}
-				u.applyEndpoints(proto)
+				u.applyEndpoints(proto, outer, inner)
 				u.invalidate()
 			})
 		}()
 		return
 	}
-	u.applyEndpoints(proto)
+	u.applyEndpoints(proto, outer, inner)
 }
 
 // refreshVPNGatePool reloads the VPN Gate country list for the OpenVPN region
@@ -1989,6 +1925,19 @@ func (u *natUI) loadVPNGateCacheOnly() {
 	}
 	u.m.vpnNodes = nodes
 	u.m.vpnCountries = vpnGateCountries(nodes)
+	// 升级前可能已固定 UDP 节点，而新字段默认关闭。启动读取缓存时清理该
+	// pin，避免界面隐藏但连接仍偷偷优先尝试实验路径。
+	if !u.m.set.OpenVPNExperimentalUDP && u.m.set.OpenVPNNode != "" {
+		for _, n := range nodes {
+			if n.id() == u.m.set.OpenVPNNode && openvpnTransportExperimental(n.transport()) {
+				u.m.set.OpenVPNNode = ""
+				_ = saveSettings(u.m.set)
+				clearPinnedRelay()
+				u.addLog(tr("已清除旧版本的 UDP 固定节点；如确需测试请在节点列表开启“UDP实验”"), false)
+				break
+			}
+		}
+	}
 	// A fresh read carries no measurements: rows show 未检测 until the user
 	// runs the manual OpenVPN handshake/speed test.
 	u.m.vpnMeasured = false
@@ -2116,7 +2065,7 @@ func (u *natUI) fetchVPNGatePoolViaWARP(allowScan bool) ([]vpnGateNode, error) {
 		return nil, err
 	}
 	var results []cachedEndpoint
-	if cs, ok := cachedScanFor(underlay, scanFamilyV6()); ok {
+	if cs, ok := cachedScanFor(plainScanIdentity(underlay, scanFamilyV6())); ok {
 		results = cs.Results
 	}
 	prefer := u.m.pin
@@ -2233,10 +2182,8 @@ func exitToggleID(id string) bool {
 	return id == "psiphon" || id == "openvpn"
 }
 
-// exitBlockReason explains why the given exit switch cannot be turned on right
-// now, in the same terms the settings page uses for its sub line. Empty means
-// the switch is available. Kept next to exitOK/exitV6OK so the painter and the
-// click handler cannot drift apart — they used to compute this separately.
+// exitBlockReason 返回出口开关当前不可用的原因，设置页副标题与点击处理共用
+// 同一结论；空字符串表示可用。Psiphon 还要求启动预检已完成且未被系统策略阻止。
 func (u *natUI) exitBlockReason(id string) string {
 	isOVPN := id == "openvpn"
 	if !u.exitV6OK() {
@@ -2253,6 +2200,15 @@ func (u *natUI) exitBlockReason(id string) string {
 	}
 	if isOVPN && !u.protoOK(probeOpenVPNProto) {
 		return tr("当前核心不支持 OpenVPN 出站")
+	}
+	if !isOVPN {
+		probe := u.m.psiphonProbe
+		if !probe.Checked {
+			return tr("正在检测 Psiphon 可执行文件与 Windows 策略…")
+		}
+		if !probe.OK {
+			return probe.Reason
+		}
 	}
 	return ""
 }
@@ -2314,8 +2270,30 @@ func (u *natUI) probeCore() {
 	})
 }
 
-func (u *natUI) applyEndpoints(proto string) {
-	cs, ok := cachedScanFor(proto, scanFamilyV6())
+// probePsiphon 在启动后异步预检 Psiphon。它不启动隧道，只检查可执行文件、
+// 官方配置，并用挂起进程确认 Windows 是否允许加载该映像；结果直接驱动设置
+// 页的禁用原因，避免用户选中后才在连接日志里看到 WinError 4551。
+func (u *natUI) probePsiphon() {
+	dir, err := coreDir()
+	if err != nil {
+		return
+	}
+	result := probePsiphonRuntime(options{}, dir)
+	u.sync(func() {
+		u.m.psiphonProbe = result
+		if result.OK {
+			u.addLog("Psiphon sidecar 预检就绪", false)
+		} else if result.Path != "" {
+			// 可执行文件存在却被策略或配置卡住才主动告警；用户从未放入
+			// Psiphon（纯 WARP 安装）时只在设置页显示不可用，不制造红色噪声。
+			u.addLog("Psiphon 预检未通过："+result.Reason, true)
+		}
+		u.invalidate()
+	})
+}
+
+func (u *natUI) applyEndpoints(proto, outer, inner string) {
+	cs, ok := cachedScanFor(scanIntentIdentity(proto, outer, inner, scanFamilyV6()))
 	if !ok || len(cs.Results) == 0 {
 		u.m.endpoints = nil
 		u.m.scanFresh = false
@@ -2531,24 +2509,20 @@ func (u *natUI) action(id string) {
 			}
 		}
 	case id == "psiphon":
-		if !u.exitV6OK() {
-			u.addLog(tr("仅 IPv6 模式下不能启用出口：Psiphon 服务器经 IPv4 出网"), true)
-			return
-		}
-		if !u.exitOK() {
-			// The renderer disables this row under a chained protocol; say why
-			// instead of letting the press vanish into the void.
-			u.addLog(u.exitBlockReason("psiphon"), true)
-			return
+		// 仅阻止“开启”；旧设置已开启但预检失败时必须允许用户关闭，否则会被
+		// 卡在每次连接前都命中同一条阻止原因的状态里。
+		if !m.psiphon {
+			if reason := u.exitBlockReason("psiphon"); reason != "" {
+				u.addLog(reason, true)
+				return
+			}
 		}
 		m.psiphon = !m.psiphon
-		// The two exits replace the same thing; enabling one turns the other
-		// off instead of letting a file/UI carry both.
+		// 两种出口互斥；开启一个会关闭另一个，避免配置或界面同时保留两者。
 		if m.psiphon {
 			m.openvpn = false
-			// The stacked exit is v4-only. Clamp the live family now:
-			// saveSettings normalizes a copy, so without this the in-memory
-			// selector would keep offering a v6 the session cannot carry.
+			// 叠加出口只支持 IPv4，立即约束内存中的地址族；saveSettings
+			// 只规范化副本，否则界面仍会继续提供当前会话无法承载的 v6。
 			if m.set.IPFamily != famV4 {
 				m.pin = ""
 				u.mutateSettings(func(s *clientSettings) {
@@ -2558,8 +2532,7 @@ func (u *natUI) action(id string) {
 			}
 		}
 		u.invalidate()
-		// Hot switch, like the protocol chips: a live connection swaps its exit
-		// without making the user disconnect by hand first.
+		// 与协议芯片一样支持热切换：已连接时直接重建出口，用户无需先断开。
 		if m.connected && u.exitOK() && !m.working && !m.connecting {
 			u.doSwitch()
 		}
@@ -2618,6 +2591,34 @@ func (u *natUI) action(id string) {
 		u.refreshVPNGatePool(true)
 	case id == "vpnprobe":
 		u.runVPNProbe()
+	case id == "vpnudp":
+		enable := !m.set.OpenVPNExperimentalUDP
+		clearPin := ""
+		if !enable && m.set.OpenVPNNode != "" {
+			for _, n := range m.vpnNodes {
+				if n.id() == m.set.OpenVPNNode && openvpnTransportExperimental(n.transport()) {
+					clearPin = m.set.OpenVPNNode
+					break
+				}
+			}
+		}
+		u.mutateSettings(func(s *clientSettings) {
+			s.OpenVPNExperimentalUDP = enable
+			if clearPin != "" {
+				s.OpenVPNNode = ""
+			}
+		})
+		if clearPin != "" {
+			clearPinnedRelay()
+		}
+		m.vpnExpanded = ""
+		m.vpnScroll = 0
+		if enable {
+			u.addLog(tr("已开启 UDP 实验：UDP 节点会标为实验，并仍排在 TCP 之后"), false)
+		} else {
+			u.addLog(tr("已关闭 UDP 实验：仅显示 TCP 中继"), false)
+		}
+		u.invalidate()
 	case id == "suburl":
 		m.dropOpen = ""
 		u.importSubscriptionURL()
@@ -2846,13 +2847,6 @@ func (u *natUI) doConnect() {
 	if m.connecting || m.working {
 		return
 	}
-	// The stop list is the one thing that outranks the button: a stopped code
-	// explains itself instead of starting a pipeline that would fail anyway.
-	if m.control.Stopped {
-		u.addLog(tr("远程控制：客户端已停用，无法连接"), true)
-		u.controlStoppedDialog()
-		return
-	}
 	// TUN without admin cannot work, and the pipeline's own refusal is a single
 	// red line with no way forward. Offer the relaunch here instead, before any
 	// work starts — the connect button is the place a user actually hits this,
@@ -2867,6 +2861,19 @@ func (u *natUI) doConnect() {
 		// the user pick 系统代理 or run the exe as administrator.
 		return
 	}
+	// 旧设置可能已经保存 psiphon=true。即使开关已因预检失败而禁用，连接
+	// 入口也必须再次挡住，避免仍然启动底座后才在 CreateProcess 处失败。
+	if m.psiphon && u.exitOK() {
+		if !m.psiphonProbe.Checked {
+			u.addLog(tr("Psiphon 运行条件仍在检测，请稍候再连接"), true)
+			return
+		}
+		if !m.psiphonProbe.OK {
+			u.addLog(m.psiphonProbe.Reason, true)
+			return
+		}
+	}
+	m.clearHomeNotice()
 	m.connecting = true
 	m.working = true
 	m.cancelling = false
@@ -2878,6 +2885,7 @@ func (u *natUI) doConnect() {
 // its disconnect phase finished on the GUI thread).
 func (u *natUI) connectAsync() {
 	m := u.m
+	m.clearHomeNotice()
 	u.stateEpoch.Add(1)
 	m.connectAt = time.Now()
 	// The pipeline gets its own context so the button can cancel one attempt
@@ -2952,7 +2960,11 @@ func (u *natUI) connectAsync() {
 				for _, l := range out {
 					u.addLogFull(l.msg, l.lv, true)
 				}
-				u.invalidate()
+				// 首页动画由 spinLoop 统一重绘；只有日志页可见时才因新日志
+				// 全量刷新，避免核心写日志与按键动画交替触发不同更新区域。
+				if u.m.page == pageLogs {
+					u.invalidate()
+				}
 			})
 		}
 		for {
@@ -3077,7 +3089,9 @@ func (u *natUI) connectAsync() {
 					return
 				}
 				u.addLog(err.Error(), true)
+				u.m.recordConnectFailure(err, u.m.set.ConnMode == "subscription")
 			} else {
+				u.m.clearHomeNotice()
 				if u.m.status.CaptureReady {
 					u.addLog("已连接", false)
 				} else {
@@ -3096,7 +3110,7 @@ func (u *natUI) connectAsync() {
 					u.loadVPNGateCacheOnly()
 				}
 			}
-			u.applyEndpoints(proto)
+			u.applyEndpoints(proto, o.outerProto, o.innerProto)
 			u.invalidate()
 		})
 	}()
@@ -3134,6 +3148,7 @@ func (u *natUI) doDisconnect() {
 	// Not connecting: the button shows a busy "断开中" while working, so the
 	// connect animation/label must not appear for a disconnect.
 	u.stateEpoch.Add(1)
+	u.m.clearHomeNotice()
 	u.m.working = true
 	go func() {
 		err := runDisconnectCmd(u.ctx, options{mixedPort: core.DefaultMixedPort})
@@ -3400,6 +3415,13 @@ func (u *natUI) hit(x, y int) (spot, bool) {
 }
 
 func (u *natUI) onDown(x, y int) {
+	if u.m.page == pageHome && u.m.noticeActive() {
+		// 提示是一次性告知：首页任意位置第一次按下只撤下提示与灰色按键，
+		// 不把同一次点击继续传给连接控件，避免阅读提示时误触重连。
+		u.m.clearHomeNotice()
+		u.invalidate()
+		return
+	}
 	u.clickDebug(x, y)
 	// The caption band belongs to the window, not to a page: the three buttons
 	// act immediately, and empty space there moves the window.
@@ -3489,7 +3511,7 @@ func (u *natUI) dropSpotOpen(id string) bool {
 	case "vpnregion":
 		return id == "drop:vpnregion" || strings.HasPrefix(id, "pickvpnregion:") ||
 			strings.HasPrefix(id, "vpncountry:") || strings.HasPrefix(id, "pickvpnnode:") ||
-			id == "vpnrefresh" || id == "vpnprobe"
+			id == "vpnrefresh" || id == "vpnprobe" || id == "vpnudp"
 	case "proto":
 		return id == "drop:proto" || strings.HasPrefix(id, "proto:")
 	case "homenode":
