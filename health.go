@@ -315,7 +315,9 @@ func optionsFromState(st clientState) options {
 		// subscriptionRelayCandidates orders by the pin, not by openvpnNode, so
 		// without this a repair would rotate off the relay the user fixed — the
 		// exact silent swap the pinned-failure dialog exists to prevent.
-		opts.openvpnNodePin = loadSettings().OpenVPNNode
+		settings := loadSettings()
+		opts.openvpnNodePin = settings.OpenVPNNode
+		opts.openvpnAllowUDP = settings.OpenVPNExperimentalUDP
 		// The relay is IPv4-only; a v6 endpoint family would fail verification
 		// on a chain that can never carry it.
 		opts.ipv6 = false
@@ -670,6 +672,7 @@ func repairOpenVPNOnce(ctx context.Context, st clientState, logf func(string)) (
 	// client's class order is what fills the rest of the list.
 	pin := loadSettings().OpenVPNNode
 	relays := vpnGateCandidates(ctx, nodes, opts.openvpnRegion, pin, vpnGateConnectNodes)
+	relays = filterVPNGateRelaysByTransport(relays, opts.openvpnAllowUDP)
 	if len(relays) == 0 {
 		logf("修复失败：VPN Gate 没有可用节点")
 		return clientState{}, false
@@ -835,6 +838,7 @@ func giveUp(logf func(string)) {
 		prev.OpenVPNMode = false
 		prev.OpenVPNRegion = ""
 		prev.OpenVPNNode = nil
+		prev.TunDevice = ""
 		_ = saveState(prev)
 	}
 	logf("已断开：请重新点击连接（会重新扫描端点）")
