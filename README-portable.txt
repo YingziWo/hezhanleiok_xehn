@@ -1,120 +1,132 @@
 ══════════════════════════════════════════════════════════════
-  WARP Client — 便携版
-  Cloudflare WARP 一键客户端 (AmneziaWG / WireGuard / MASQUE)
+  XEHN — Windows 便携版
+  Cloudflare WARP 客户端（AmneziaWG / WireGuard / MASQUE）
 ══════════════════════════════════════════════════════════════
 
 【使用须知】
 
-  · 本软件开源免费，仅供学习交流使用，禁止售卖！
-  · 项目主页(免费下载/反馈): https://github.com/hezhanleiok/xehn
-  · 每台设备首次运行会生成一个控制码(「关于」页可见)；
-    若该控制码被远程停用，客户端将无法连接。
-  · 程序只在本机配置一条加密隧道，不提供、不代理任何服务器资源。
+  · 本软件开源免费，仅供学习交流使用，禁止售卖。
+  · 项目主页：https://github.com/hezhanleiok/xehn
+  · 本程序只配置本机隧道，不提供、不代理任何自有服务器。
+  · 远程停用功能已移除：不生成控制码、不轮询停用名单，也不会远程阻止连接。
+  · 首次连接会为当前设备注册 WARP 账号；便携包不携带账号、设置或运行状态。
 
 【快速开始】
 
-  1. 解压到任意可写目录
-  2. 双击 xehn.exe
-     → 弹出原生图形窗口(深色 Proton 风格,非网页)
-     → 首次点击「连接」会自动注册本设备的 WARP 账号 + 扫描最优端点
-  3. 窗口内即可看到:出口 IP、国家、延迟、Colo 节点,以及实时延迟图表
+  1. 解压到任意可写目录。
+  2. 双击 xehn.exe，打开原生 Windows 窗口。
+  3. 选择单层协议或协议组合，再点击首页“连接”。
+  4. 系统代理模式可直接使用；TUN 需要右键“以管理员身份运行”。
 
-【图形界面说明】
+【当前支持的组合】
 
-  · 左上「协议」:选择 AWG / WG / MASQUE / MASQUE H2
-  · 「连接选项」:
-      - TUN 全局模式        整机流量走隧道(需管理员权限)
-      - 连接前重新扫描      每次连接都重扫端点,取当时最优
-      - WARP in WARP(链式)  内层隧道穿过外层 WARP,规避深度检测;
-                             开启后可再选内层协议 WG/AWG
-  · 「国家 / Colo 过滤」:点选只允许的国家/机房,连接时自动择优
-  · 中央大圆:连接/断开;下方显示 出口IP/国家/延迟/Colo
-  · 「实时延迟(ms)」:连接后每 2 秒采样一次的延迟曲线图
-  · 「缓存端点」:扫描结果列表(端点/国家/COLO/延迟/丢包),
-     点击某行即可锁定该端点(固定连接)
-  · 底栏「核心」:未安装时可一键下载 Clash 核心
+  · 单层直接连接：WireGuard、AWG、MASQUE H3、MASQUE H2
+  · 单层 + Psiphon：WG/AWG/MASQUE H3/MASQUE H2 + Psiphon
+  · 单层 + OpenVPN：WG/AWG/MASQUE H3/MASQUE H2 + VPN Gate OpenVPN
+  · GOOL / WARP-in-WARP：WG/AWG 外层与 WG/AWG 内层的 4 种配对
+  · MASQUE in MASQUE：固定两层 MASQUE
 
-  TUN 全局模式:右键 xehn.exe → 以管理员身份运行
+  链式组合不支持再叠 Psiphon/OpenVPN。MASQUE H2、MASQUE in MASQUE
+  依赖可用端点资源；扫描不到资源时不会继续伪装连接成功。
+
+【图形界面】
+
+  · 首页：连接按钮、计时、协议选择、流量/延迟和运行提示。
+  · 模式：WARP/订阅模式、内外层协议、订阅和节点管理。
+  · 设置：系统代理/TUN、本地端口、局域网共享、IPv6、路由预设、
+    Psiphon/OpenVPN 出口与地区、DNS 守护状态、开机启动/自动连接。
+  · 日志：运行日志、连接阶段记录和诊断复制。
+  · 关于：程序/核心版本、更新和项目链接。
+
+  主题支持浅色/深色/跟随系统；语言支持中文/English。
+
+【固定策略】
+
+  · REST 控制器默认固定 9090（与混合端口冲突时取相邻端口）；混合端口可修改。
+  · MTU 自动选择；端点超时固定 2 秒；启动时默认不强制重扫。
+  · 自动健康修复、自定义 DNS 关闭、DNS 关闭开关和 DNS 防泄漏关闭
+    不由设置页开放；手改 settings.json 也不能解除。
+  · settings.json 带 schema_version，保存采用原子替换；损坏时备份为
+    settings.corrupt-*.bak 并记录日志。
+
+【Psiphon 出口】
+
+  · core\psiphon.exe 与 core\client.config 必须成对存在。
+  · Psiphon 是独立进程，经本机 SOCKS 成为最终出口。
+  · 当前上游官方 Windows 二进制未签名。正式工作流从固定 v2.0.44 源码
+    在独立模块构建 amd64 sidecar；仍需发布方证书签名才能消除智能应用
+    控制/WDAC 的拦截风险。
+  · 启动时会预检程序、官方配置和 Windows 策略，失败原因显示在设置页。
+  · 测试目录中的 core\psiphon-xehn.exe 优先于原装 core\psiphon.exe。
+
+【VPN Gate / OpenVPN】
+
+  · VPN Gate 由志愿者提供公共节点，不提供商业 VPN 的隐私或质量承诺。
+  · 首页使用 VPN Gate 时会显示橙色公共中继隐私提示。
+  · 默认只显示、测速和使用 TCP 中继。
+  · 当前 mihomo 上游存在 OpenVPN UDP 路径，但本项目尚未重新完成真实
+    网络 UDP 握手验收，所以节点选择器默认关闭 UDP 实验。
+  · 点击选择器中的“UDP实验:关/开”后才会显示并允许 UDP 固定节点；
+    UDP 自动排序仍在 TCP 后。CLI 对应 --openvpn-allow-udp，默认关闭。
+  · 当前不支持导入自有 .ovpn。
+
+【TUN 与 DNS 守护】
+
+  · 仅管理员 TUN 会话需要。
+  · 只守护持有默认路由的 Ethernet/PPP/Wi-Fi/WWAN 上行，不改 Hyper-V、
+    Docker、WSL、其它 VPN 或 XEHN 自身虚拟网卡。
+  · IPv4 守护地址只有 198.18.0.2；IPv6 只有 fdfe:dcba:9876::2。
+  · 写入前原子保存 dns-guard.json；写入失败会回滚，回滚不完整时保留
+    基线并在设置页显示“DNS守护有残留”。
+  · 断开、失败清理、giveUp、启动自愈和退出都会尝试恢复宿主 DNS。
 
 【目录说明】
 
-  xehn.exe       唯一的程序文件:双击启动原生图形窗口;
-                        带子命令运行时作为命令行工具(输出到当前终端)
-  core\
-    mihomo.exe          Clash 核心 — 独立文件,可单独替换更新
-    psiphon.exe         (可选) Psiphon 出口组件 — 独立可执行文件 (GPL-3.0)
-    client.config       (可选) Psiphon 官方凭据 — 与 psiphon.exe 成对必需
-    server_list.dat     (可选) Psiphon 初始服务器列表
-    geosite.dat         Geo 数据 — 「绕过大陆」分流预设需要
-    geoip.metadb        Geo 数据 — 同上;缺失时首次使用会自动下载
-  licenses\
-    GPL-3.0.txt         GPL-3.0 许可证全文(mihomo 与 Psiphon 均为 GPL-3.0)
-  THIRD_PARTY_NOTICES.md  第三方组件清单与再分发义务(再分发前请阅读)
+  xehn.exe              唯一的程序文件，GUI/CLI 共用
+  core\mihomo.exe       流量核心，可独立升级
+  core\psiphon.exe      Psiphon sidecar；client.config 为官方配置
+  core\psiphon-xehn.exe 可选的自建测试 sidecar（若存在则优先）
+  core\geosite.dat      绕过大陆分流所需 Geo 数据
+  core\geoip.metadb     绕过大陆分流所需 Geo 数据
+  licenses\GPL-3.0.txt  GPL-3.0 许可证
+  THIRD_PARTY_NOTICES.md 第三方组件和再分发说明
 
-  运行时自动生成(都在本目录内,删除即重置):
-    warpscout-account.json   本设备的 WARP 账号(首次连接/扫描时自动注册)
-    cache.json               扫描结果缓存(6 小时有效)
-    state.json               连接状态
-    core\config.yaml         mihomo 配置
-    xehn.log          日志
+  运行时生成：warpscout-account.json、settings.json、state.json、
+  cache.json、core\config.yaml、xehn.log、dns-guard.json 等。
+  不要把本机 warpscout-account.json 复制到另一台设备。
 
-【分发到新设备】
+【命令行示例】
 
-  ZIP 内不含任何账号数据。把解压后的目录拷到另一台电脑时,首次连接或扫描
-  会自动为那台设备注册新的 WARP 账号。
-  不要把本机的 warpscout-account.json 一起复制过去 — 它代表当前设备的
-  WARP 身份,带过去会沿用旧账号而不是重新注册。
-
-【核心更新(核心分离设计)】
-
-  方式一(推荐):面板底栏点「核心」一键下载最新 mihomo
-  方式二:手动替换 core\mihomo.exe 为新版即可,GUI 程序无需重新编译
-  方式三:下载任意 mihomo-windows-amd64 版本,改名为 mihomo.exe
-         放入 core\ 目录(https://github.com/MetaCubeX/mihomo/releases)
-
-【命令行用法】
-
-  与 GUI 是同一个 xehn.exe,在终端带子命令运行即可。
-  注意:该 exe 为窗口子系统,cmd 不会等待命令结束(提示符会先返回);
-  注册/连接仍在后台继续,输出显示在当前终端。
-
-  xehn.exe register              注册 WARP 账号
-  xehn.exe connect -p awg        连接(awg/wg/masque/masque-h2)
+  xehn.exe gui
+  xehn.exe register
+  xehn.exe connect -p awg
   xehn.exe connect -p awg --psiphon
-                                        基础协议 + Psiphon 出口(最终出口 IP 变为 Psiphon 的)
-  xehn.exe connect --tun         TUN 全局模式(需管理员)
-  xehn.exe status                查看出口 IP/延迟/国家
-  xehn.exe list                  查看缓存的端点
-  xehn.exe disconnect            断开并还原系统代理
-  xehn.exe gui                   启动原生图形窗口
-  xehn.exe gui --web             旧网页面板(浏览器模式)
-  xehn.exe scan -best -p awg     只扫描输出最优端点
+  xehn.exe connect -p awg --openvpn
+  xehn.exe connect -p wwarp -outer-proto awg -inner-proto wg
+  xehn.exe connect -p masque-mm
+  xehn.exe status
+  xehn.exe disconnect
+
+  旧的 gui --web 浏览器模式不在当前构建中。
 
 【常见问题】
 
-  Q: 连接后没网?
-  A: 检查 xehn.log;先 disconnect 再重连;或换协议
-     (AWG 抗封锁能力最强,推荐优先使用)
+  Q：连接后没有网络？
+  A：查看日志页和 xehn.log；无互联网、无端点资源、DNS 守护失败会分别给出
+     提示。先断开再重连，或在系统代理/TUN 之间切换排查。
 
-  Q: 想完全重置?
-  A: 删除目录内生成的文件(保留 exe 和 core\)后重新连接
+  Q：为什么页面没有自动修复/重扫/MTU/DNS 开关？
+  A：这些策略已在当前构建中内部固定，避免与健康守护和 DNS 防泄漏冲突。
 
-  Q: Psiphon 出口怎么用?
-  A: 把官方 psiphon.exe 与 client.config 放进 core\ ,然后
-     xehn.exe connect -p awg --psiphon
-     基础协议(WG/AWG/MASQUE)负责内层承载,最终公网出口 IP 变为 Psiphon 的;
-     status 会显示组合态,如 session=AWG-Psiphon。
-     也可用环境变量指定路径:PSIPHON_EXE、PSIPHON_CONFIG。
-     注意:Psiphon 组件为 GPL-3.0,以独立进程 + 本地 SOCKS 方式集成,不并入主程序。
+  Q：为什么 UDP 节点默认看不到？
+  A：UDP over OpenVPN 当前列为实验路径，默认只使用 TCP；需要测试时在节点
+     选择器显式打开“UDP实验”。是否稳定取决于核心版本与当前网络。
 
-  Q: 默认代理端口?
-  A: 混合端口 7890 (HTTP+SOCKS),系统代理自动设置;
-     REST 控制器 9090
-
-  Q: 与其他 Clash 工具冲突?
-  A: 确保没有其他程序占用 7890/9090 端口
+  Q：为什么 +Psiphon 开关被禁用？
+  A：见设置页副标题。可能是缺少 core\psiphon.exe/client.config，或 Windows
+     智能应用控制/WDAC 阻止了未签名映像。项目本身不绕过系统代码完整性策略。
 
 ──────────────────────────────────────────────────────────────
-  基于 github.com/vernette/warpscout 扫描引擎 + mihomo 核心
-  可选:Psiphon 出口组件(psiphon-tunnel-core, GPL-3.0, 独立进程)
+  基于 vernette/warpscout 的扫描引擎思路 + 独立 mihomo 核心
+  可选 Psiphon 独立 sidecar 与 VPN Gate OpenVPN 出口
 ──────────────────────────────────────────────────────────────
