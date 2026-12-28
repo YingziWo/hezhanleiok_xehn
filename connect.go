@@ -235,6 +235,15 @@ func proxyHelperAllowed() bool {
 // The system proxy is only touched AFTER the data plane is verified, so the
 // host is never pointed at a tunnel that does not pass traffic.
 func runConnectCmd(ctx context.Context, opts options) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !opts.hostChecked {
+		if err := ensureHostOnline(ctx); err != nil {
+			return err
+		}
+		opts.hostChecked = true
+	}
 	err := runConnectInner(ctx, opts)
 	// The steps below report their own errors, and a step that dies because the
 	// context was cancelled usually wraps that into "registration failed: ...".
@@ -352,7 +361,7 @@ func runConnectInner(ctx context.Context, opts options) error {
 	// the silence so the click does not look dead.
 	if opts.scanNow {
 		stageMsg(fmt.Sprintf("[%s] 重新扫描端点，约 1-2 分钟，请稍候…", label))
-	} else if _, ok := cachedScanFor(scanKeyFor(opts), scanFamilyV6()); !ok {
+	} else if _, ok := cachedScanFor(scanIdentityForOptions(opts, scanFamilyV6())); !ok {
 		stageMsg(fmt.Sprintf("[%s] 首次使用：注册账号并扫描端点，约 1-2 分钟，请稍候…", label))
 	}
 	stageMsg(fmt.Sprintf("[%s] 扫描 WARP 端点…", label))
@@ -386,18 +395,9 @@ func runConnectInner(ctx context.Context, opts options) error {
 			cands = cands[:connectMaxAttempts]
 		}
 		if len(cands) == 0 {
-			// A cache that is "fresh" but holds no working endpoint is useless to
-			// this connect: the earlier scan may simply have run while this
-			// protocol had nothing (AWG / MASQUE-H2 caches go empty that way, and
-			// then never get refreshed). Rescan once instead of failing instantly
-			// — an immediate failure is exactly what "clicking connect does
-			// nothing, no 连接中" was.
-			if !opts.scanNow {
-				stageMsg(fmt.Sprintf("[%s] 缓存中无可用端点，重新扫描…", label))
-				opts.scanNow = true
-				return runConnectCmd(ctx, opts)
-			}
-			return fmt.Errorf("no working endpoint found")
+			// 扫描/缓存已明确给出零个可用端点时立即结束，不再自动重扫。
+			// 反复扫描既浪费等待时间，也会掩盖“该协议没有资源”的结果。
+			return fmt.Errorf("%w: no working endpoint found", errNoEndpointResource)
 		}
 	}
 	stageMsg(fmt.Sprintf("[%s] 可用端点 %d 个，首选 %s (%s %s)",
@@ -561,7 +561,7 @@ func runConnectInner(ctx context.Context, opts options) error {
 		st.Connected = false
 		_ = saveState(st)
 	}
-	return fmt.Errorf("connect failed: tunnel verification failed on %d endpoint(s): %w", len(cands), lastErr)
+	return fmt.Errorf("%w: tunnel verification failed on %d endpoint(s): %v", errNoEndpointResource, len(cands), lastErr)
 }
 
 // runConnectPsiphon wires the V1 Psiphon exit as a two-axis session: the base
@@ -637,13 +637,8 @@ func runConnectPsiphon(ctx context.Context, opts options) error {
 			cands = cands[:connectMaxAttempts]
 		}
 		if len(cands) == 0 {
-			// Nothing usable in the cache/scan: rescan rather than give up.
-			if !opts.scanNow {
-				stageMsg(fmt.Sprintf("[%s] 无可用基础端点，重新扫描…", label))
-				opts.scanNow = true
-				return runConnectPsiphon(ctx, opts)
-			}
-			return fmt.Errorf("no working endpoint found")
+			// 没有可用基础端点时直接回报无资源，不在同一次点击里连续重扫。
+			return fmt.Errorf("%w: no working endpoint found", errNoEndpointResource)
 		}
 	}
 
@@ -743,7 +738,7 @@ func runConnectPsiphon(ctx context.Context, opts options) error {
 		opts.scanNow = true
 		return runConnectPsiphon(ctx, opts)
 	}
-	return fmt.Errorf("connect failed: Psiphon 隧道验证失败于 %d 个基础端点: %w", len(cands), lastErr)
+	return fmt.Errorf("%w: Psiphon 隧道验证失败于 %d 个基础端点: %v", errNoEndpointResource, len(cands), lastErr)
 }
 
 // runConnectOpenVPN wires the V2 OpenVPN exit into the same two-axis shape as
@@ -833,12 +828,9 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 			}
 		}
 		if len(cands) == 0 {
-			if !opts.scanNow {
-				stageMsg(fmt.Sprintf("[%s] 无可用基础端点，重新扫描…", label))
-				opts.scanNow = true
-				return runConnectOpenVPN(ctx, opts)
-			}
-			return fmt.Errorf("no working endpoint found")
+			// 已扫描为零或唯一候选无法转发时立即结束级联尝试，避免出现日志
+			// 已显示 0 个结果却仍继续重扫并启动 OpenVPN 组合的行为。
+			return fmt.Errorf("%w: no working endpoint found", errNoEndpointResource)
 		}
 	}
 	stageMsg(fmt.Sprintf("[%s] 基础端点 %d 个可用", label, len(cands)))
@@ -892,11 +884,16 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 	// by an automatic pick.
 	nodes = withPinnedRelay(nodes, opts.openvpnNodePin)
 	relays := vpnGateCandidates(ctx, nodes, opts.openvpnRegion, opts.openvpnNodePin, vpnGateConnectNodes)
+	beforeTransportFilter := len(relays)
+	relays = filterVPNGateRelaysByTransport(relays, opts.openvpnAllowUDP)
 	// Reconnects should reuse the relay that last carried traffic instead of
 	// walking the class/latency ladder again. A manual pin always wins, and a
 	// region that still has relays of its own is not overridden.
 	relays = preferLastGoodVPNGate(relays, opts.openvpnNodePin, opts.openvpnRegion)
 	if len(relays) == 0 {
+		if beforeTransportFilter > 0 && !opts.openvpnAllowUDP {
+			return fmt.Errorf("当前节点均为 UDP 实验中继，默认仅使用 TCP；请在出口地区窗口打开“UDP实验”后再试")
+		}
 		if opts.openvpnRegion != "" {
 			return fmt.Errorf("VPN Gate 当前没有 %s 地区的可用节点，请换一个出口地区", opts.openvpnRegion)
 		}
@@ -933,7 +930,7 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 		}
 	}
 	if opts.openvpnNodePin != "" && !pinned {
-		stageMsg(fmt.Sprintf("[%s] 固定节点 %s 不在当前 VPN Gate 列表中，本次按排序自动选点", label, opts.openvpnNodePin))
+		stageMsg(fmt.Sprintf("[%s] 固定节点 %s 不在当前可用列表（或属于未启用的 UDP 实验），本次按排序自动选点", label, opts.openvpnNodePin))
 	}
 	if pinned {
 		// A pin means "connect to THIS relay, or tell me you could not". Only
@@ -943,11 +940,10 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 		// landed on a different country's relay while the settings still showed
 		// the pin. The user's requirement is explicit: 固定哪个节点就用哪个节点.
 		//
-		// The one exception is a relay this core cannot dial at all. Failing in
-		// the first second with the reason beats spending five 44s attempts to
-		// report the same thing.
-		if proto := ovpnProtoOf(relays[0]); !openvpnTransportSupported(proto) {
-			return fmt.Errorf("connect failed: 固定节点 %s 的 OpenVPN 配置使用 UDP 传输，当前内核的 openvpn 出站只能在 TCP 上建链（3 个 UDP 节点实测全部无法握手）。请在节点列表里换一个 TCP 节点",
+		// 默认过滤已在上面移除 UDP；这里保留入口防线，旧调用绕过界面时
+		// 仍不能用实验传输冒充已支持的稳定路径。
+		if proto := ovpnProtoOf(relays[0]); !openvpnTransportAllowed(proto, opts.openvpnAllowUDP) {
+			return fmt.Errorf("固定节点 %s 使用 UDP 传输；当前默认仅启用 TCP，请在出口地区窗口打开“UDP实验”后再试",
 				opts.openvpnNodePin)
 		}
 		for _, ce := range cands {
@@ -1193,10 +1189,10 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 		// Say plainly that the pin was respected and nothing was swapped behind
 		// the user's back — that silence is what looked like the pin being
 		// ignored. The settings still hold the pick, so one tap switches it.
-		return fmt.Errorf("connect failed: 固定节点 %s 在 %d 个基础端点上都没连上（已按你的固定选择停止，没有换成别的节点）：%w",
-			opts.openvpnNodePin, len(cands), lastErr)
+		return fmt.Errorf("%w: 固定节点 %s 在 %d 个基础端点上都没连上：%v",
+			errNoEndpointResource, opts.openvpnNodePin, len(cands), lastErr)
 	}
-	return fmt.Errorf("connect failed: OpenVPN 出口在 %d 个组合上均未通过验证: %w", tried, lastErr)
+	return fmt.Errorf("%w: OpenVPN 出口在 %d 个组合上均未通过验证: %v", errNoEndpointResource, tried, lastErr)
 }
 
 // proxyDelayMS asks the core to dial through one named outbound and report the
@@ -1850,6 +1846,7 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 		APIPort:   opts.apiPort,
 		CorePID:   c.PID(),
 		TUN:       opts.tunMode,
+		TunDevice: opts.tunDevice,
 		AllowLan:  opts.allowLan,
 		Family:    opts.ipFamily(),
 		NoProxy:   opts.noProxy,
@@ -1981,16 +1978,11 @@ func markEndpointDead(opts options, ce cachedEndpoint) {
 	if err != nil {
 		return
 	}
-	// scanKeyFor, not opts.proto: a chained connect must mark the endpoint
-	// dead in the chain's own cache (wwarp), not in the outer carrier's plain
-	// cache where it never gets looked up again.
-	key := scanCacheKey(scanKeyFor(opts), scanFamilyV6())
-	raw, ok := store.Get(key)
+	// 失效端点必须写回与本次扫描完全相同的协议组合；否则嵌套扫描淘汰的
+	// 只可能是别的组合，当前组合下次仍会挑中同一个坏点。
+	id := scanIdentityForOptions(opts, scanFamilyV6())
+	cs, ok := loadCachedScan(store, id)
 	if !ok {
-		return
-	}
-	var cs cachedScan
-	if json.Unmarshal(raw, &cs) != nil {
 		return
 	}
 	changed := false
@@ -2003,9 +1995,7 @@ func markEndpointDead(opts options, ce cachedEndpoint) {
 	if !changed {
 		return
 	}
-	if raw, err := json.Marshal(cs); err == nil {
-		_ = store.Put(key, raw)
-	}
+	putCachedScan(store, id, cs)
 }
 
 // pickOuterEndpoint resolves the outer carrier endpoint for a WARP-in-WARP
@@ -2013,22 +2003,29 @@ func markEndpointDead(opts options, ce cachedEndpoint) {
 // and returns its best working endpoint. The outer half of a chain is just a
 // plain tunnel, so its scan is the plain one — never the chained scan, which
 // is what the inner half uses.
-func pickOuterEndpoint(ctx context.Context, opts options) (string, error) {
+func outerEndpointScanOptions(opts options) options {
 	outerOpts := opts
 	outerOpts.proto = opts.outerProto
+	outerOpts.sessionProto = opts.outerProto
+	outerOpts.outerProto = ""
+	outerOpts.innerProto = ""
 	outerOpts.through = ""
-	// Inherit scanNow: a fresh-scan retry (every inner candidate died on this
-	// outer) must rescan the outer pool too, or the same dead endpoint wins
-	// the re-pick straight from the stale cache.
+	// 重新扫描重试必须连同外层一起刷新，否则同一个已失效的外层会从旧缓存
+	// 被重新选中，内层再怎么换端点也无法恢复。
 	outerOpts.scanNow = opts.scanNow
 	outerOpts.pick = ""
+	return outerOpts
+}
+
+func pickOuterEndpoint(ctx context.Context, opts options) (string, error) {
+	outerOpts := outerEndpointScanOptions(opts)
 	results, _, err := runCachedScan(ctx, outerOpts)
 	if err != nil {
 		return "", fmt.Errorf("outer endpoint scan failed: %w", err)
 	}
 	best, ok := pickBest(results)
 	if !ok {
-		return "", fmt.Errorf("no working outer endpoint for %s: run a scan first", opts.outerProto)
+		return "", fmt.Errorf("%w: no working outer endpoint for %s", errNoEndpointResource, opts.outerProto)
 	}
 	return best.Endpoint, nil
 }
@@ -2215,6 +2212,7 @@ func runDisconnectCmd(ctx context.Context, opts options) error {
 	state.OpenVPNMode = false
 	state.OpenVPNRegion = ""
 	state.OpenVPNNode = nil
+	state.TunDevice = ""
 	_ = saveState(state)
 	// The core is stopped, so nothing holds the tunnel adapter open any more.
 	// Closing a wintun handle leaves the device installed (measured), so
@@ -2422,15 +2420,12 @@ func runListCmd(ctx context.Context, opts options) error {
 	if err != nil {
 		return err
 	}
-	key := scanCacheKey(opts.proto, scanFamilyV6())
-	raw, ok := store.Get(key)
+	id := scanIntentIdentity(opts.proto, opts.outerProto, opts.innerProto, scanFamilyV6())
+	cs, ok := loadCachedScan(store, id)
 	if !ok {
-		fmt.Fprintf(os.Stdout, "no cached scan for proto=%s ipv6=%t\n", opts.proto, scanFamilyV6())
+		fmt.Fprintf(os.Stdout, "no cached scan for user=%s outer=%s inner=%s ipv6=%t\n",
+			id.UserProto, id.OuterProto, id.InnerProto, id.IPv6)
 		return nil
-	}
-	var cs cachedScan
-	if err := json.Unmarshal(raw, &cs); err != nil {
-		return fmt.Errorf("cache corrupt: %w", err)
 	}
 	fmt.Fprintf(os.Stdout, "cached scan: proto=%s ipv6=%t at=%s (%d endpoints)\n", cs.Proto, cs.IPv6, cs.At.Format(time.RFC3339), len(cs.Results))
 	fmt.Fprintf(os.Stdout, "%-24s %-10s %-12s %-6s %-8s %-8s %-8s\n", "ENDPOINT", "COUNTRY", "COLO", "NODE", "EP-PING", "TUN-PING", "LOSS")
