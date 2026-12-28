@@ -36,24 +36,12 @@ jobs:
         gh release download -R MetaCubeX/meta-rules-dat -p "geosite.dat" -D core
         gh release download -R MetaCubeX/meta-rules-dat -p "geoip.metadb" -D core
 
-        # 3. 克隆 Psiphon 官方二进制仓库并拉取 LFS 实体文件 (psiphon.exe)
-        $psiRepo = "https://github" + ".com/Psiphon-Labs/psiphon-tunnel-core-binaries.git"
-        git clone --depth 1 $psiRepo psi_tmp
-        Push-Location psi_tmp
-        git lfs install
-        git lfs pull --include="windows/*"
-        Pop-Location
-
-        $psiExe = Get-ChildItem -Path "psi_tmp\windows" -Filter "*.exe" | Where-Object {
-            $_.Name -notmatch "386|x86\.exe|arm" -and $_.Length -gt 1MB
-        } | Select-Object -First 1
-
-        if ($psiExe) {
-            Copy-Item -Path $psiExe.FullName -Destination "core\psiphon.exe" -Force
-            Write-Host "Bundled psiphon.exe ($([math]::Round((Get-Item 'core\psiphon.exe').Length/1MB,1)) MB)"
-        } else {
-            throw "Failed to find valid 64-bit psiphon.exe!"
-        }
+        # 3. 在独立 Go 模块中从固定源码构建 Psiphon sidecar。
+        # 主程序与 Psiphon 使用不同 qpack 版本，不能合并在同一个 go.mod 中；
+        # 这里保留真实进程边界，并避免继续分发来源提交不明确的官方二进制仓库快照。
+        $env:GOPROXY = "https://proxy.golang.org,direct"
+        .\build-psiphon-sidecar.ps1 -OutputPath "core\psiphon.exe"
+        Write-Host "Built Psiphon sidecar ($([math]::Round((Get-Item 'core\psiphon.exe').Length/1MB,1)) MB)"
 
         # 4. 全自动获取官方 client.config（零人工干预）
         # 优先尝试从原作者仓库的 Release 包中提取原装 client.config 和 server_list.dat
