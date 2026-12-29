@@ -1761,7 +1761,8 @@ func (u *natUI) refreshVPNGatePool(force ...bool) {
 		return
 	}
 	forced := len(force) > 0 && force[0]
-	nodes, at := loadVPNGateCache()
+	udpOnly := u.m.set.OpenVPNUDPOnly
+	nodes, at := loadVPNGateCacheFor(udpOnly)
 	stale := forced || len(nodes) == 0 || time.Since(at) >= vpnGateCacheTTL
 	if len(nodes) > 0 {
 		u.m.vpnNodes = nodes
@@ -1778,13 +1779,19 @@ func (u *natUI) refreshVPNGatePool(force ...bool) {
 	go func() {
 		fresh, route, err := u.fetchVPNGatePool()
 		if len(fresh) > 0 {
+			fresh = filterVPNGateCacheNodes(fresh, udpOnly)
+			if len(fresh) == 0 {
+				err = fmt.Errorf("VPN Gate 当前没有 UDP 节点")
+			}
+		}
+		if len(fresh) > 0 {
 			// Replace, never accumulate. VPN Gate's list is live: a relay that
 			// is absent from this snapshot may already be offline, so carrying
 			// it forward from an earlier fetch would offer dead exits and make
 			// 刷新 meaningless. What a refresh delivers is exactly what the API
 			// says right now.
 			fresh = capVPNGatePool(fresh)
-			saveVPNGateCache(fresh)
+			saveVPNGateCacheFor(fresh, time.Now(), udpOnly)
 			// Paint before the second pass. The cheap sources already answered;
 			// holding the list back for a tunnel handshake would reintroduce
 			// exactly the delay this refresh exists to remove.
@@ -1799,7 +1806,7 @@ func (u *natUI) refreshVPNGatePool(force ...bool) {
 					len(fresh), len(u.m.vpnCountries), tr(route)), false)
 				u.invalidate()
 			})
-			fresh = u.supplementVPNGatePool(fresh)
+			fresh = u.supplementVPNGatePool(fresh, udpOnly)
 		}
 		u.sync(func() {
 			u.m.vpnPoolBusy = false
@@ -1848,7 +1855,7 @@ func (u *natUI) refreshVPNGatePool(force ...bool) {
 //
 // Failure is silent by design. The cheap sources already painted a usable list;
 // a dead tunnel must not turn a successful refresh into an error.
-func (u *natUI) supplementVPNGatePool(base []vpnGateNode) []vpnGateNode {
+func (u *natUI) supplementVPNGatePool(base []vpnGateNode, udpOnly bool) []vpnGateNode {
 	extra, label, err := u.fetchVPNGatePoolFromOtherEgress()
 	if err != nil {
 		u.sync(func() {
@@ -1860,7 +1867,16 @@ func (u *natUI) supplementVPNGatePool(base []vpnGateNode) []vpnGateNode {
 	if len(extra) == 0 {
 		return base
 	}
+	extra = filterVPNGateCacheNodes(extra, udpOnly)
+	if len(extra) == 0 {
+		u.sync(func() {
+			u.addLog(tr("其他出口没有发现新的 UDP 节点"), false)
+			u.invalidate()
+		})
+		return base
+	}
 	merged := capVPNGatePool(unionVPNGateNodes(base, extra))
+	merged = filterVPNGateCacheNodes(merged, udpOnly)
 	// Count by key, not by length: capVPNGatePool may drop relays when the union
 	// hits vpnGateMaxNodes, so a length comparison would report "no new nodes"
 	// for a pass that actually replaced the pool.
@@ -1881,7 +1897,7 @@ func (u *natUI) supplementVPNGatePool(base []vpnGateNode) []vpnGateNode {
 		})
 		return base
 	}
-	saveVPNGateCache(merged)
+	saveVPNGateCacheFor(merged, time.Now(), udpOnly)
 	u.sync(func() {
 		u.m.vpnNodes = merged
 		u.m.vpnCountries = vpnGateCountries(merged)
@@ -1919,22 +1935,21 @@ func (u *natUI) fetchVPNGatePoolFromOtherEgress() ([]vpnGateNode, string, error)
 // and opening the region picker must never fetch or measure anything. Only the
 // 刷新 button may fetch live data, and only 延迟测试 may measure a node.
 func (u *natUI) loadVPNGateCacheOnly() {
-	nodes, _ := loadVPNGateCache()
-	if len(nodes) == 0 {
-		return
-	}
+	udpOnly := u.m.set.OpenVPNUDPOnly
+	nodes, _ := loadVPNGateCacheFor(udpOnly)
 	u.m.vpnNodes = nodes
 	u.m.vpnCountries = vpnGateCountries(nodes)
-	// 升级前可能已固定 UDP 节点，而新字段默认关闭。启动读取缓存时清理该
-	// pin，避免界面隐藏但连接仍偷偷优先尝试实验路径。
-	if !u.m.set.OpenVPNExperimentalUDP && u.m.set.OpenVPNNode != "" {
-		for _, n := range nodes {
-			if n.id() == u.m.set.OpenVPNNode && openvpnTransportExperimental(n.transport()) {
-				u.m.set.OpenVPNNode = ""
-				_ = saveSettings(u.m.set)
-				clearPinnedRelay()
-				u.addLog(tr("已清除旧版本的 UDP 固定节点；如确需测试请在节点列表开启“UDP实验”"), false)
-				break
+	// 模式切换后若旧 pin 属于另一传输，立即清理，避免界面只显示一种协议而
+	// 后台固定记录仍指向另一种。当前模式内的固定节点保留为首选。
+	if pin := u.m.set.OpenVPNNode; pin != "" {
+		if n, ok := loadPinnedRelay(pin); ok && openvpnTransportExperimental(n.transport()) != udpOnly {
+			u.m.set.OpenVPNNode = ""
+			_ = saveSettings(u.m.set)
+			clearPinnedRelay()
+			if udpOnly {
+				u.addLog(tr("已清除旧的 TCP 固定节点；“UDP模式”只使用 UDP 节点"), false)
+			} else {
+				u.addLog(tr("已清除 UDP 固定节点；关闭“UDP模式”后只显示 TCP 节点"), false)
 			}
 		}
 	}
@@ -2592,31 +2607,47 @@ func (u *natUI) action(id string) {
 	case id == "vpnprobe":
 		u.runVPNProbe()
 	case id == "vpnudp":
-		enable := !m.set.OpenVPNExperimentalUDP
-		clearPin := ""
-		if !enable && m.set.OpenVPNNode != "" {
-			for _, n := range m.vpnNodes {
-				if n.id() == m.set.OpenVPNNode && openvpnTransportExperimental(n.transport()) {
-					clearPin = m.set.OpenVPNNode
-					break
-				}
-			}
+		if m.vpnPoolBusy {
+			u.addLog(tr("VPN Gate 节点正在刷新，请完成后再切换 UDP 模式"), false)
+			u.invalidate()
+			return
 		}
+		enable := !m.set.OpenVPNUDPOnly
+		oldPin := m.set.OpenVPNNode
 		u.mutateSettings(func(s *clientSettings) {
-			s.OpenVPNExperimentalUDP = enable
-			if clearPin != "" {
-				s.OpenVPNNode = ""
-			}
+			s.OpenVPNUDPOnly = enable
+			// 传输模式改变后旧 pin 可能属于另一协议；清空后由用户在新池中重新选择。
+			s.OpenVPNNode = ""
 		})
-		if clearPin != "" {
+		if oldPin != "" {
 			clearPinnedRelay()
 		}
 		m.vpnExpanded = ""
 		m.vpnScroll = 0
 		if enable {
-			u.addLog(tr("已开启 UDP 实验：UDP 节点会标为实验，并仍排在 TCP 之后"), false)
+			// 切换即建立专用快照：先从已经扫描到的混合列表剔除 TCP，保留
+			// 原快照时间后写入 vpngate-udp-nodes.json；若原快照已过期或
+			// 没有 UDP 节点，再自动刷新并从新结果中继续只保存 UDP。
+			source := append([]vpnGateNode(nil), m.vpnNodes...)
+			mixedAt := time.Time{}
+			if len(source) == 0 {
+				source, mixedAt = loadVPNGateCacheFor(false)
+			} else {
+				_, mixedAt = loadVPNGateCacheFor(false)
+			}
+			udpNodes := filterVPNGateCacheNodes(source, true)
+			needRefresh := len(udpNodes) == 0 || mixedAt.IsZero() || time.Since(mixedAt) >= vpnGateCacheTTL
+			saveVPNGateCacheFor(udpNodes, mixedAt, true)
+			m.vpnNodes = udpNodes
+			m.vpnCountries = vpnGateCountries(udpNodes)
+			m.vpnMeasured = false
+			u.addLog(trf("已开启 UDP 模式：已从当前端点中筛选 %d 个 UDP 节点并写入专用端点文件", len(udpNodes)), false)
+			if needRefresh {
+				u.refreshVPNGatePool(true)
+			}
 		} else {
-			u.addLog(tr("已关闭 UDP 实验：仅显示 TCP 中继"), false)
+			u.loadVPNGateCacheOnly()
+			u.addLog(tr("已关闭 UDP 模式：恢复 TCP 中继列表；专用 UDP 端点文件保留供下次使用"), false)
 		}
 		u.invalidate()
 	case id == "suburl":
