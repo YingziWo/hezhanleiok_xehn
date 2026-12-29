@@ -100,10 +100,13 @@ type clientSettings struct {
 	// OpenVPNNode pins one relay inside that country (country-ip-port, the same
 	// id the picker shows). Empty means "auto": the connect picks by latency.
 	OpenVPNNode string `json:"openvpn_node"`
-	// OpenVPNExperimentalUDP 允许选择器显示并尝试 UDP 中继。当前 mihomo 源码
-	// 接受该路径，但实网 UDP-over-dialer-proxy 稳定性仍需逐版本验证，所以默认
-	// 关闭；打开后也只把 UDP 放在 TCP 之后，用户固定节点时才优先。
-	OpenVPNExperimentalUDP bool `json:"openvpn_experimental_udp"`
+	// OpenVPNUDPOnly 是正式的“仅 UDP”模式开关。默认关闭；开启后选择器、
+	// 连接、修复和测速只使用专用 UDP 节点池，固定节点只作为首选，失败后
+	// 允许自动轮换其他 UDP 中继。旧键 openvpn_experimental_udp 在读取时迁移。
+	OpenVPNUDPOnly bool `json:"openvpn_udp_only,omitempty"`
+	// OpenVPNExperimentalUDP 只用于读取 p1.07～p1.05 的旧设置，迁移后清零且
+	// 不再写回；保留字段是为了兼容旧 JSON，不代表当前界面仍是实验功能。
+	OpenVPNExperimentalUDP bool `json:"openvpn_experimental_udp,omitempty"`
 	// Pin is the endpoint the user picked as the default node; empty means the
 	// fastest cached endpoint wins.
 	Pin string `json:"pin"`
@@ -208,7 +211,7 @@ type clientSettings struct {
 
 const (
 	settingsName          = "settings.json"
-	settingsSchemaVersion = 2
+	settingsSchemaVersion = 3
 )
 
 func defaultSettings() clientSettings {
@@ -302,11 +305,19 @@ func migrateLegacySettings(raw []byte, s *clientSettings) []string {
 		}
 	}
 	var legacy struct {
-		GeoSplit bool `json:"geo_split"`
+		GeoSplit bool  `json:"geo_split"`
+		OldUDP   *bool `json:"openvpn_experimental_udp"`
 	}
 	if json.Unmarshal(raw, &legacy) == nil && legacy.GeoSplit && s.ProxyMode == legacyModeRule {
 		s.ProxyMode = modeBypass
 		notes = append(notes, "旧 rule+geo_split -> bypass")
+	}
+	if legacy.OldUDP != nil {
+		if _, hasNew := keys["openvpn_udp_only"]; !hasNew && *legacy.OldUDP {
+			s.OpenVPNUDPOnly = true
+			notes = append(notes, "旧 openvpn_experimental_udp=true -> openvpn_udp_only=true")
+		}
+		s.OpenVPNExperimentalUDP = false
 	}
 	if len(s.SubSources) == 0 && len(s.Subscriptions) > 0 {
 		migrated := 0
@@ -570,6 +581,8 @@ func (s *clientSettings) normalize() {
 		s.OpenVPNRegion = ""
 	}
 	s.OpenVPNNode = strings.TrimSpace(s.OpenVPNNode)
+	// 旧 UDP 实验键只作为迁移输入，规范化后不再持久化。
+	s.OpenVPNExperimentalUDP = false
 	// 旧版远程控制字段只作为迁移输入读取，立即清空，确保下一代 settings 不
 	// 再携带看似仍有远程停用能力的身份信息。
 	s.ControlCode = ""
@@ -728,7 +741,7 @@ func (s clientSettings) apply(o *options) {
 	o.psiphonRegion = s.PsiphonRegion
 	o.openvpnRegion = s.OpenVPNRegion
 	o.openvpnNodePin = s.OpenVPNNode
-	o.openvpnAllowUDP = s.OpenVPNExperimentalUDP
+	o.openvpnAllowUDP = s.OpenVPNUDPOnly
 	// Mode B: imported Clash proxies become the base outbound. Leaving these
 	// empty in mode A is exactly the previous behaviour.
 	o.connMode = s.ConnMode
