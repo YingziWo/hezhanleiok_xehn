@@ -1,0 +1,201 @@
+name: Update VPNPool Nodes
+
+on:
+  #schedule:
+  #  - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-nodes:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout default branch
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Fetch direct runner view
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf vantages nodes.json
+          mkdir -p vantages
+
+          for attempt in 1 2 3; do
+            echo "Direct view attempt $attempt: fetching VPN Gate nodes..."
+            if go run ./tools/vpnpool -out vantages/direct.json && test -s vantages/direct.json; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              sleep 15
+            fi
+          done
+          echo "::error::Failed to fetch a non-empty direct VPN Gate snapshot"
+          exit 1
+
+      - name: Fetch supplementary WARP egress view
+        id: warp
+        shell: bash
+        run: |
+          set -uo pipefail
+          WARP_OK=false
+          cleanup() {
+            sudo warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          echo "Installing temporary Cloudflare WARP client..."
+          if ! curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg \
+              | sudo gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg; then
+            echo "::warning::Could not install Cloudflare WARP key; publishing direct view only"
+            echo "warp_ok=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ jammy main" \
+            | sudo tee /etc/apt/sources.list.d/cloudflare-client.list >/dev/null
+          if ! sudo apt-get update -qq || ! sudo apt-get install -y cloudflare-warp; then
+            echo "::warning::Could not install Cloudflare WARP; publishing direct view only"
+            echo "warp_ok=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          sudo systemctl start warp-svc || true
+          sleep 2
+          sudo warp-cli --accept-tos registration new || true
+
+          if sudo warp-cli --accept-tos mode proxy; then
+            WARP_PROXY="socks5://127.0.0.1:40000"
+          else
+            echo "::warning::WARP proxy mode unavailable; using temporary full-tunnel mode"
+            WARP_PROXY=""
+            sudo warp-cli --accept-tos mode warp || true
+          fi
+
+          if ! sudo warp-cli --accept-tos connect; then
+            echo "::warning::Cloudflare WARP could not connect; publishing direct view only"
+            echo "warp_ok=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CONNECTED=false
+          for i in $(seq 1 30); do
+            if sudo warp-cli --accept-tos status 2>&1 | grep -qi "Connected"; then
+              CONNECTED=true
+              break
+            fi
+            sleep 2
+          done
+          if [ "$CONNECTED" != "true" ]; then
+            echo "::warning::Cloudflare WARP did not become connected; publishing direct view only"
+            echo "warp_ok=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "WARP connected; fetching the second source-address view..."
+          if [ -n "$WARP_PROXY" ]; then
+            if go run ./tools/vpnpool -proxy "$WARP_PROXY" -out vantages/warp.json && test -s vantages/warp.json; then
+              WARP_OK=true
+            elif go run ./tools/vpnpool -proxy "http://127.0.0.1:40000" -out vantages/warp.json && test -s vantages/warp.json; then
+              WARP_OK=true
+            fi
+          else
+            if go run ./tools/vpnpool -out vantages/warp.json && test -s vantages/warp.json; then
+              WARP_OK=true
+            fi
+          fi
+
+          if [ "$WARP_OK" = "true" ]; then
+            echo "Supplementary WARP snapshot fetched"
+            echo "warp_ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::WARP egress fetch failed; publishing direct view only"
+            echo "warp_ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Merge same-run direct and WARP views
+        shell: bash
+        run: |
+          set -euo pipefail
+          go run ./tools/vpnpool -merge-dir vantages -out "$RUNNER_TEMP/merged-nodes.json"
+
+          python3 - "$RUNNER_TEMP/merged-nodes.json" <<'PY'
+          import json, pathlib, sys
+          data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          nodes = data.get("nodes") or []
+          protos = {}
+          countries = set()
+          for n in nodes:
+              proto = n.get("proto", "tcp")
+              protos[proto] = protos.get(proto, 0) + 1
+              if n.get("country_short"):
+                  countries.add(n["country_short"])
+          print(f"merged pool: {len(nodes)} relays, {len(countries)} countries, protocols={protos}")
+          if len(nodes) < 20:
+              sys.exit("refusing to publish a merged pool with fewer than 20 relays")
+          PY
+
+      - name: Force overwrite nodes.json on pool branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "actions@github.local"
+
+          git checkout --orphan pool
+          git rm -rf . || true
+
+          cp "$RUNNER_TEMP/merged-nodes.json" ./nodes.json
+          git add nodes.json
+          git commit -m "chore: update nodes.json [skip ci]"
+          git push --force origin pool
+
+      - name: Verify published nodes.json endpoint
+        shell: bash
+        run: |
+          set -euo pipefail
+          sleep 5
+
+          HOST_PREFIX="https://raw."
+          HOST_DOMAIN="githubusercontent.com"
+          RAW_URL="${HOST_PREFIX}${HOST_DOMAIN}/${{ github.repository }}/pool/nodes.json"
+          echo "Verifying endpoint: $RAW_URL"
+
+          HTTP_CODE=$(curl -sSL -w '%{http_code}' -o /tmp/verify.json --retry 3 --retry-delay 5 "$RAW_URL")
+
+          if [ "$HTTP_CODE" -eq 200 ] && jq -e '.nodes | length > 0' /tmp/verify.json >/dev/null 2>&1; then
+            VERIFIED_COUNT=$(jq '.nodes | length' /tmp/verify.json)
+            UPDATED_AT=$(jq -r '.at' /tmp/verify.json)
+            echo "Verification passed: HTTP $HTTP_CODE | Nodes: $VERIFIED_COUNT | Timestamp: $UPDATED_AT"
+          else
+            echo "::warning::Endpoint verification returned HTTP $HTTP_CODE or invalid JSON (CDN edge cache may still be propagating)."
+          fi
+
+      - name: Purge and warm up jsDelivr CDN cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          PURGE_HOST="https://purge."
+          CDN_HOST="https://cdn."
+          DOMAIN="jsdelivr.net/gh/${{ github.repository }}@pool/nodes.json"
+
+          echo "Purging jsDelivr cache..."
+          curl -sS "${PURGE_HOST}${DOMAIN}" || true
+          sleep 3
+
+          echo "Warming up CDN endpoint..."
+          CDN_CODE=$(curl -sSL -w '%{http_code}' -o /tmp/cdn_verify.json "${CDN_HOST}${DOMAIN}")
+          if [ "$CDN_CODE" -eq 200 ] && jq -e '.nodes | length > 0' /tmp/cdn_verify.json >/dev/null 2>&1; then
+            CDN_AT=$(jq -r '.at' /tmp/cdn_verify.json)
+            echo "CDN warm-up passed: HTTP $CDN_CODE | CDN Timestamp: $CDN_AT"
+          else
+            echo "::warning::CDN warm-up returned HTTP $CDN_CODE"
+          fi
