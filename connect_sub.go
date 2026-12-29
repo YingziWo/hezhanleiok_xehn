@@ -297,7 +297,7 @@ func repairSubscriptionOnce(ctx context.Context, opts options, logf func(string)
 // subscriptionRelayCandidates picks the VPN Gate relays a subscription-mode
 // session may exit through, ordered by this client's own measurements.
 func subscriptionRelayCandidates(opts options) ([]vpnGateNode, error) {
-	nodes, at := loadVPNGateCache()
+	nodes, at := loadVPNGateCacheFor(opts.openvpnAllowUDP)
 	if len(nodes) == 0 || time.Since(at) > vpnGateCacheTTL {
 		// A stale/empty pool is still worth trying: the picker may have just
 		// measured it, and failing here would strand a working session.
@@ -307,7 +307,7 @@ func subscriptionRelayCandidates(opts options) ([]vpnGateNode, error) {
 	}
 	nodes = filterVPNGateRelaysByTransport(nodes, opts.openvpnAllowUDP)
 	if len(nodes) == 0 {
-		return nil, fmt.Errorf("VPN Gate 当前只有 UDP 实验节点，默认仅使用 TCP；请在出口地区窗口打开“UDP实验”后再试")
+		return nil, fmt.Errorf("VPN Gate 当前没有可用的 TCP 节点；请在出口地区窗口打开“UDP模式”后再试")
 	}
 	if opts.openvpnNodePin != "" {
 		// A pinned relay is the user's choice, but it must not be the ONLY
