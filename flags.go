@@ -160,8 +160,8 @@ type options struct {
 	// it only decides which node is tried first.
 	openvpnNodePin string
 	openvpnNode    *vpnGateNode
-	// openvpnAllowUDP 是显式启用的实验开关。未开启时 UDP 中继不进入候选；
-	// 开启后仍排在 TCP 之后，只有用户固定 UDP 节点才会优先尝试。
+	// openvpnAllowUDP 是正式的“仅 UDP”模式。默认关闭；开启后只从专用 UDP
+	// 节点池取候选，固定节点只作为首选，失败后允许轮换其他 UDP 中继。
 	openvpnAllowUDP bool
 	// openvpnSpeedGate enables the connect-time speed floor: a working relay
 	// whose measured throughput is below the floor is rotated out. The health
@@ -543,6 +543,8 @@ func setupConnectFlags(fs *flag.FlagSet, o *options) {
 	fs.StringVar(&o.psiphonExe, "psiphon-exe", "", "")
 	fs.BoolVar(&o.openvpnMode, "openvpn", false, "")
 	fs.StringVar(&o.openvpnRegion, "openvpn-region", "", "")
+	fs.BoolVar(&o.openvpnAllowUDP, "openvpn-udp-only", false, "")
+	// 旧自动化参数保留为同义别名，避免既有命令行脚本失效。
 	fs.BoolVar(&o.openvpnAllowUDP, "openvpn-allow-udp", false, "")
 	// Mode B from the command line: -sub imports the subscription into this run
 	// only. It never writes settings.json, so a headless test cannot leave a
