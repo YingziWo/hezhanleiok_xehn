@@ -560,4 +560,8 @@ func TestOpenVPNProvenWindowIsShorter(t *testing.T) {
 	if openvpnProvenWarmupWindow < 10*time.Second {
 		t.Fatalf("proven window %v is too short to complete a real handshake", openvpnProvenWarmupWindow)
 	}
+	// 最后兜底没有“下一个候选”，不能继承已证明路径的 14 秒短窗口。
+	if got := openvpnFallbackWarmupBudget(); got != openvpnWarmupWindow || got <= openvpnProvenWarmupWindow {
+		t.Fatalf("慢节点最后兜底应使用完整握手窗口 %v，实际 %v", openvpnWarmupWindow, got)
+	}
 }
