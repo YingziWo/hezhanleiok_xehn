@@ -1556,7 +1556,7 @@ func (u *natUI) paintOpenVPNRegionDropdownSmall(c *walk.Canvas, x, y, w, h float
 			if n, ok := u.vpnNodeByID(pin); ok {
 				label = u.vpnCountryLabel(n.CountryShort) + " · " + u.vpnNodeSlot(n)
 				if openvpnTransportExperimental(n.transport()) {
-					label += " · UDP实验"
+					label += " · UDP"
 				}
 			}
 		}
@@ -1585,13 +1585,13 @@ type vpnPopupRow struct {
 }
 
 func (u *natUI) vpnNodeTransportAllowed(n vpnGateNode) bool {
-	return openvpnTransportAllowed(n.transport(), u.m.set.OpenVPNExperimentalUDP)
+	return openvpnTransportAllowed(n.transport(), u.m.set.OpenVPNUDPOnly)
 }
 
-// vpnVisibleCountries 在 UDP 实验关闭时按过滤后的 TCP 节点重新统计，避免标题
-// 仍显示包含隐藏 UDP 的总数。
+// vpnVisibleCountries 按当前正式传输模式统计节点，避免标题显示另一协议
+// 专用池中的数量。UDP 模式下 m.vpnNodes 本身就是独立的仅 UDP 快照。
 func (u *natUI) vpnVisibleCountries() []vpnGateCountry {
-	if u.m.set.OpenVPNExperimentalUDP {
+	if u.m.set.OpenVPNUDPOnly {
 		return u.m.vpnCountries
 	}
 	return vpnGateCountries(filterVPNGateRelaysByTransport(u.m.vpnNodes, false))
@@ -1884,8 +1884,8 @@ func (u *natUI) vpnProbeProgressRow(c *walk.Canvas, x, y, w, h float64) {
 }
 
 // vpnPickerHeader 是出口地区弹窗的标题行：固定的「出口地区」标签，加
-// 「延迟测试」「刷新」「UDP实验:关/开」三枚按钮。UDP 默认关闭过滤器；打开
-// 后同时允许选择、测速和连接，适合明确需要测试 UDP over OpenVPN 的场景。
+// 「延迟测试」「刷新」「UDP模式:关/开」三枚按钮。模式默认关闭，只使用
+// TCP 中继；打开后切换为独立 UDP 节点池，只显示、测速和连接 UDP 节点。
 func (u *natUI) vpnPickerHeader(c *walk.Canvas, x, y, w, h float64) {
 	const (
 		bw    = 76.0
@@ -1935,12 +1935,12 @@ func (u *natUI) vpnPickerHeader(c *walk.Canvas, x, y, w, h float64) {
 		u.addSpot("vpnrefresh", refreshR, true)
 	}
 
-	// UDP 实验过滤开关。关闭时标签明确写“关”，不把实验路径伪装成普通 TCP；
-	// 打开后用橙色强调风险，节点行仍显示“UDP实验”运输标记。
-	fLabel := tr("UDP实验:关")
+	// 正式 UDP-only 模式开关。关闭时只使用 TCP 池；打开后切换为独立 UDP
+	// 文件，节点行显示 UDP 运输标记，固定节点只作为首选。
+	fLabel := tr("UDP模式:关")
 	fCol, fBg := th.dim, th.chip
-	if u.m.set.OpenVPNExperimentalUDP {
-		fLabel = tr("UDP实验:开")
+	if u.m.set.OpenVPNUDPOnly {
+		fLabel = tr("UDP模式:开")
 		fCol, fBg = th.warn, th.accentSoft
 	}
 	u.fillRound(c, fBg, filterR, ctrlRadius)
@@ -1979,7 +1979,7 @@ func (u *natUI) vpnProbeCandidates() ([]vpnGateNode, string) {
 		nodes = u.vpnNodesIn(cc) // 已按延迟/测速排序
 	}
 	if len(nodes) == 0 {
-		nodes = append([]vpnGateNode(nil), filterVPNGateRelaysByTransport(u.m.vpnNodes, u.m.set.OpenVPNExperimentalUDP)...)
+		nodes = append([]vpnGateNode(nil), filterVPNGateRelaysByTransport(u.m.vpnNodes, u.m.set.OpenVPNUDPOnly)...)
 		sortVPNGateNodesByLatency(nodes)
 	}
 	// 3) Nothing selected = every node in the pool. Truncating here is what made
@@ -2135,7 +2135,7 @@ func (u *natUI) runVPNProbe() {
 
 	cfg := DefaultProbeConfig() // Top 8 / 单节点 2MiB / 总 16MiB / 独立端口
 	cfg.Render = u.probeRenderConfig
-	cfg.AllowUDPExperimental = u.m.set.OpenVPNExperimentalUDP
+	cfg.AllowUDPExperimental = u.m.set.OpenVPNUDPOnly
 	cfg.Log = func(s string) {
 		u.sync(func() { u.addLog(s, false) })
 	}
@@ -2379,13 +2379,12 @@ func (u *natUI) vpnNodePopupRow(c *walk.Canvas, x, y, w, h float64, n vpnGateNod
 	// Slot name, coloured by class; the class word is inside the name.
 	u.txt(c, g.nameX, y+(h-20)/2, g.nameW, 20, u.vpnNodeSlot(n), u.f.f10, u.vpnClassColor(n.classKey()))
 
-	// 运输标签：UDP 在当前上游源码中有实现，但本客户端尚未完成真实网络验收，
-	// 因此只有打开实验开关后才显示，并用橙色直接标明“UDP实验”。
+	// 运输标签：正式 UDP 模式中的候选全部来自独立 UDP 快照。
 	chipBg := th.accentSoft
 	chipLabel, chipCol := strings.ToUpper(n.transport()), th.dim
 	if openvpnTransportExperimental(n.transport()) {
 		chipBg = th.line
-		chipLabel, chipCol = tr("UDP实验"), th.warn
+		chipLabel, chipCol = "UDP", th.warn
 	}
 	chipR := u.r(g.protoX, y+(h-18)/2, g.protoW, 18)
 	u.fillRound(c, chipBg, chipR, 4)
