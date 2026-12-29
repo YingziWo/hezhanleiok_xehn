@@ -59,7 +59,7 @@ func TestSettingsSchemaMigrationLogsAndPersistsCurrentVersion(t *testing.T) {
 	if got.SchemaVersion != settingsSchemaVersion || got.CaptureMode != captureTun || got.IPFamily != famV6 {
 		t.Fatalf("v1 迁移结果错误：%+v", got)
 	}
-	for _, want := range []string{"schema 1 -> 2", "旧 tun 开关", "旧 ipv6 开关"} {
+	for _, want := range []string{"schema 1 -> 3", "旧 tun 开关", "旧 ipv6 开关"} {
 		if !strings.Contains(logs, want) {
 			t.Fatalf("迁移日志缺少 %q：%q", want, logs)
 		}
@@ -75,8 +75,8 @@ func TestSettingsSchemaMigrationLogsAndPersistsCurrentVersion(t *testing.T) {
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		t.Fatalf("原子保存后的 settings.json 不是有效 JSON：%v", err)
 	}
-	if string(fields["schema_version"]) != "2" {
-		t.Fatalf("schema_version=%s，期望 2", fields["schema_version"])
+	if string(fields["schema_version"]) != "3" {
+		t.Fatalf("schema_version=%s，期望 3", fields["schema_version"])
 	}
 	if _, err := os.Stat(path + ".tmp"); !os.IsNotExist(err) {
 		t.Fatalf("原子保存后残留 settings.json.tmp：%v", err)
