@@ -100,9 +100,8 @@ func TestPinnedRelayRecordIsValidJSON(t *testing.T) {
 	}
 }
 
-// TestUDPRelaysAreDemoted 固定当前的风险边界：上游 mihomo 源码已有 OpenVPN
-// UDP 路径，但历史实网握手失败且尚未重新验收，因此默认过滤器移除 UDP；只有
-// 明确开启实验开关后才保留并排在 TCP 后面，固定 UDP 节点可保持用户指定位置。
+// TestUDPRelaysAreDemoted 验证混合池仍把 UDP 排在 TCP 后，而正式模式边界
+// 是互斥的：默认只留 TCP，开启仅 UDP 后只留 UDP，两种候选不再混用。
 func TestUDPRelaysAreDemoted(t *testing.T) {
 	udp := sampleRelay("jp-9.9.9.9-1912")
 	udp.Proto = "udp"
@@ -125,8 +124,8 @@ func TestUDPRelaysAreDemoted(t *testing.T) {
 	if got := filterVPNGateRelaysByTransport([]vpnGateNode{udp, tcp}, false); len(got) != 1 || got[0].id() != tcp.id() {
 		t.Fatalf("默认过滤器应仅保留 TCP：%v", idsOf(got))
 	}
-	if got := filterVPNGateRelaysByTransport([]vpnGateNode{udp, tcp}, true); len(got) != 2 {
-		t.Fatalf("UDP 实验开启后应保留两类节点：%v", idsOf(got))
+	if got := filterVPNGateRelaysByTransport([]vpnGateNode{udp, tcp}, true); len(got) != 1 || got[0].id() != udp.id() {
+		t.Fatalf("仅 UDP 模式应只保留 UDP 节点：%v", idsOf(got))
 	}
 	// A pin is exempt: the connect reports it instead of quietly moving on.
 	got = demoteUDPRelays([]vpnGateNode{udp, tcp}, udp.id())
