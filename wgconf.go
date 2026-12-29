@@ -403,17 +403,38 @@ func mihomoOpenVPNProxy(p ovpnProfile, capMTU int) []kv {
 	)
 }
 
-// openvpnTransportExperimental 标识 UDP 中继。核对 mihomo v1.19.35 源码后，
-// OpenVPN outbound 会以 dialer.DialContext(ctx,"udp",...) 建链，proxydialer
-// 也支持 UDP ListenPacketContext，所以不能再说“内核完全不支持 UDP”。但本
-// 客户端曾在真实网络测得 UDP 中继持续握手超时，而上游能力与当前网络/版本的
-// 稳定性尚未重新现场验证，因此仍归为实验路径，默认不自动使用。
+// openvpnTransportExperimental 标识 UDP 中继。函数名和设置键保留旧名称以
+// 兼容现有配置；2026-12-29 现场已用 mihomo v1.19.36 验证 WireGuard、AWG、
+// MASQUE H3 均能经固定 UDP VPN Gate 节点完成 OpenVPN 握手与数据面出网。
+// 当前仍保守地默认 opt-in，公共节点是否可用由实际握手结果决定。
 func openvpnTransportExperimental(proto string) bool {
 	return strings.EqualFold(strings.TrimSpace(proto), "udp")
 }
 
+// openvpnTCPPortProbeApplies 判断能否用现有 TCP SOCKS 端口探测来辅助判断
+// 中继状态。该探测只建立 TCP 连接，不能证明 UDP 数据报能到达 OpenVPN
+// 服务端；UDP 中继必须由 mihomo 的真实 OpenVPN 握手结果决定可用性。
+func openvpnTCPPortProbeApplies(proto string) bool {
+	return !openvpnTransportExperimental(proto)
+}
+
+// openvpnPinnedCanStopAfterTCPProbe 是固定节点提前停止的唯一判定。只有
+// TCP 中继在 TCP 端口探测已经成功、且至少试过两个底座时才允许停止；
+// UDP 中继无论 TCP 端口是否可连、已经试过多少底座，都必须继续到所有
+// 可用底座实际完成 OpenVPN 握手或失败为止。
+func openvpnPinnedCanStopAfterTCPProbe(proto string, relayReachable bool, tried int) bool {
+	return openvpnTCPPortProbeApplies(proto) && relayReachable && tried >= 2
+}
+
+// openvpnPinIsHard 决定固定节点失败后能否自动换其他中继。普通模式保持
+// 硬固定；正式“仅 UDP”模式把固定节点作为首选，失败后必须允许轮换同池
+// 的其他 UDP 节点，否则频繁连接后单个节点被限流就会让整条链路不可用。
+func openvpnPinIsHard(selected bool, udpOnly bool) bool {
+	return selected && !udpOnly
+}
+
 // openvpnTransportAllowed 是连接、修复和手动测速共用的唯一放行规则。
-// allowUDP=false 时只允许 TCP；显式打开实验开关后才允许 UDP 进入候选。
+// allowUDP=false 时只允许 TCP；显式打开当前 opt-in 开关后才允许 UDP 进入候选。
 func openvpnTransportAllowed(proto string, allowUDP bool) bool {
 	return allowUDP || !openvpnTransportExperimental(proto)
 }
