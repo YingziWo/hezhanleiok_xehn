@@ -94,8 +94,8 @@ type ProbeConfig struct {
 	// about whether the tunnel can reach it. That pre-check alone was killing
 	// most of a 94-node list before any handshake was even attempted.
 	SkipReachCheck bool
-	// AllowUDPExperimental 对应界面“UDP实验”开关。关闭时 UDP 节点不进入
-	// 自动候选，手动测速也明确拒绝；打开后允许真实握手，由结果决定可用性。
+	// AllowUDPExperimental 保留旧字段名以兼容内部调用；现在对应正式的
+	// “仅 UDP”模式。关闭时 UDP 不进入候选，开启后只测专用 UDP 节点池。
 	AllowUDPExperimental bool
 }
 
@@ -369,10 +369,9 @@ func runOneProbe(ctx context.Context, cfg ProbeConfig, node ProbeNode, idx, slot
 		out.Err = err
 		return out
 	}
-	// UDP 在当前 mihomo 源码中存在真实路径，但历史实网握手失败且尚未在
-	// 本版本重新验收，因此只有用户明确打开实验开关才消耗握手预算。
+	// “仅 UDP”模式默认关闭；开启后只用专用 UDP 节点池并消耗真实握手预算。
 	if !openvpnTransportAllowed(node.Proto, cfg.AllowUDPExperimental) {
-		out.Err = fmt.Errorf("UDP 为中继实验路径，请先在节点列表打开“UDP实验”")
+		out.Err = fmt.Errorf("当前未开启“仅 UDP”模式，请先在节点列表打开“UDP模式”")
 		return out
 	}
 	// Cheap reachability gate first: no core, no config, no 30s budget. A relay
