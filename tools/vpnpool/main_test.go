@@ -7,8 +7,8 @@ import (
 	"testing"
 )
 
-// writeVantageSnapshot 写出一个独立出口视角的快照，模拟 Actions 矩阵中
-// Ubuntu/Windows/macOS 各自上传的 nodes.json。
+// writeVantageSnapshot 写出一个独立出口视角的快照，模拟直连与 WARP
+// 在同一轮抓取得到的 nodes.json。
 func writeVantageSnapshot(t *testing.T, dir, sub string, nodes []node) {
 	t.Helper()
 	target := filepath.Join(dir, sub)
@@ -31,8 +31,8 @@ func TestMergeSnapshotsDirUnionsIndependentVantages(t *testing.T) {
 	shared := node{IP: "203.0.113.10", Port: 443, Proto: "tcp", Profile: "shared"}
 	tcp := node{IP: "203.0.113.10", Port: 443, Proto: "tcp", Profile: "shared"}
 	udp := node{IP: "203.0.113.10", Port: 1194, Proto: "udp", Profile: "udp"}
-	writeVantageSnapshot(t, dir, "ubuntu", []node{shared})
-	writeVantageSnapshot(t, dir, "windows", []node{tcp, udp})
+	writeVantageSnapshot(t, dir, "direct", []node{shared})
+	writeVantageSnapshot(t, dir, "warp", []node{tcp, udp})
 	got, count, err := mergeSnapshotsDir(dir)
 	if err != nil {
 		t.Fatal(err)
