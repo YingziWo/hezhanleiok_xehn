@@ -188,7 +188,41 @@ const (
 	// for one slow source plus a second opinion, or the per-source ceiling just
 	// gets clipped by the budget and changes nothing.
 	masqueColdProbeBudget = 12 * time.Second
+	// tunAdapterReadyWait 要覆盖 mihomo/Wintun 在旧适配器尚未释放时的内部
+	// 重试窗口。现场日志中冲突约 15 秒后自行恢复；20 秒留出创建默认路由
+	// 与接口进入 Up 状态的余量。核心 REST 就绪不等于宿主机 TUN 已可用。
+	tunAdapterReadyWait = 20 * time.Second
+	tunAdapterPoll      = 250 * time.Millisecond
 )
+
+// waitForTunReady 反复执行只读就绪探针，直到接口 Up 且默认路由已指向它。
+// verify 与轮询间隔可注入，便于纯逻辑测试；调用方负责设置总超时和取消。
+func waitForTunReady(ctx context.Context, interval time.Duration, verify func() error) error {
+	if interval <= 0 {
+		interval = tunAdapterPoll
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	var lastErr error
+	for {
+		lastErr = verify()
+		if lastErr == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%w（最后一次探测：%w）", ctx.Err(), lastErr)
+		case <-ticker.C:
+		}
+	}
+}
+
+// waitForRunningTunAdapter 把生产只读探针接入等待器，不修改适配器或路由。
+func waitForRunningTunAdapter(ctx context.Context, name string) error {
+	return waitForTunReady(ctx, tunAdapterPoll, func() error {
+		return verifyRunningTunAdapter(name)
+	})
+}
 
 // slowRelayError marks a relay that passed every data-plane check but measured
 // below the usable-speed floor. The connect loop rotates past it without
@@ -200,6 +234,29 @@ func (e *slowRelayError) Error() string {
 	return fmt.Sprintf("出口实测速度过慢（≈%d KB/s，低于 %d KB/s）", e.bps/1024, openvpnMinBps/1024)
 }
 
+// openvpnSlowFallback 保存已完整通过数据面、只因速度低于门槛而暂未采用
+// 的候选。所有更快候选失败后，它会按原基础端点/节点复验一次并接受慢连接。
+type openvpnSlowFallback struct {
+	ce   cachedEndpoint
+	node vpnGateNode
+	bps  int64
+}
+
+// pickOpenVPNSlowFallback 在多个已验证可用的慢候选中保留速度最高者。
+// 它只做纯选择，不触碰核心或宿主网络，便于回归测试兜底策略。
+func pickOpenVPNSlowFallback(cur *openvpnSlowFallback, ce cachedEndpoint, node vpnGateNode, bps int64) *openvpnSlowFallback {
+	if cur == nil || bps > cur.bps {
+		return &openvpnSlowFallback{ce: ce, node: node, bps: bps}
+	}
+	return cur
+}
+
+// openvpnFallbackWarmupBudget 是最后兜底复验的握手预算。它不是“已证明路径
+// 的后续候选”，失败后已没有下一组可换，必须使用完整窗口吸收节点抖动。
+func openvpnFallbackWarmupBudget() time.Duration {
+	return openvpnWarmupWindow
+}
+
 // authRejectError marks a relay that answered the OpenVPN handshake with
 // AUTH_FAILED. The rejection is definitive (a retry never succeeds) and it
 // proves the base endpoint forwarded the handshake, so the connect loop drops
@@ -208,6 +265,23 @@ type authRejectError struct{ reason string }
 
 func (e *authRejectError) Error() string {
 	return fmt.Sprintf("OpenVPN 出口认证被拒绝（%s），立即换节点", e.reason)
+}
+
+// openvpnPostHandshakeError 标记“OpenVPN 预热握手已经真实成功，但随后
+// HTTPS/吞吐数据面验证失败”。它不等于节点完全可用，却足以证明当前底座
+// 到中继的 OpenVPN 路径有应答；外层候选循环据此对后续底座启用较短握手
+// 窗口，同时仍继续尝试其余底座，不能像 TCP 端口探测那样提前停止。
+type openvpnPostHandshakeError struct{ err error }
+
+func (e *openvpnPostHandshakeError) Error() string { return e.err.Error() }
+func (e *openvpnPostHandshakeError) Unwrap() error { return e.err }
+
+// openvpnFailureProvesHandshake 判断错误是否携带真实 OpenVPN 握手证据。
+// 使用 errors.As 兼容 %w 包装，普通超时、本地核心错误和 TCP 端口探测结果
+// 均不会满足该条件。
+func openvpnFailureProvesHandshake(err error) bool {
+	var target *openvpnPostHandshakeError
+	return errors.As(err, &target)
 }
 
 // slowWarpError marks a WARP/MASQUE endpoint that passed every data-plane
@@ -874,7 +948,7 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 	// The relay pool: cached list first, live fetch otherwise. VPN Gate is often
 	// blocked from this network directly, so the fetch can ride the base scan's
 	// netstack (fetchVPNGateViaWARP) before any session exists.
-	nodes, err := vpnGateNodesFor(ctx, results, run, opts.scanNow)
+	nodes, err := vpnGateNodesForMode(ctx, results, run, opts.scanNow, opts.openvpnAllowUDP)
 	if err != nil {
 		return fmt.Errorf("获取 VPN Gate 节点失败: %w", err)
 	}
@@ -892,7 +966,7 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 	relays = preferLastGoodVPNGate(relays, opts.openvpnNodePin, opts.openvpnRegion)
 	if len(relays) == 0 {
 		if beforeTransportFilter > 0 && !opts.openvpnAllowUDP {
-			return fmt.Errorf("当前节点均为 UDP 实验中继，默认仅使用 TCP；请在出口地区窗口打开“UDP实验”后再试")
+			return fmt.Errorf("当前节点均为 UDP 中继，TCP 模式不可用；请在出口地区窗口打开“UDP模式”后再试")
 		}
 		if opts.openvpnRegion != "" {
 			return fmt.Errorf("VPN Gate 当前没有 %s 地区的可用节点，请换一个出口地区", opts.openvpnRegion)
@@ -920,8 +994,11 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 		idx int
 	}
 	var pairs []ovpnPair
-	pinned := opts.openvpnNodePin != "" && len(relays) > 0 && relays[0].id() == opts.openvpnNodePin
-	if pinned {
+	selectedPin := opts.openvpnNodePin != "" && len(relays) > 0 && relays[0].id() == opts.openvpnNodePin
+	// 仅 UDP 模式下固定节点是“首选”而非硬锁：先试用户选择，失败后由对角
+	// 候选自动轮换其他 UDP 中继。普通 TCP 模式保留原有硬固定语义。
+	pinned := openvpnPinIsHard(selectedPin, opts.openvpnAllowUDP)
+	if selectedPin {
 		// Self-heal the record: a pin that came from an older build (or from
 		// settings written by hand) has no stored node yet, and the next list
 		// refresh would drop it exactly like the report describes.
@@ -929,8 +1006,11 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 			savePinnedRelay(relays[0])
 		}
 	}
-	if opts.openvpnNodePin != "" && !pinned {
-		stageMsg(fmt.Sprintf("[%s] 固定节点 %s 不在当前可用列表（或属于未启用的 UDP 实验），本次按排序自动选点", label, opts.openvpnNodePin))
+	if selectedPin && !pinned {
+		stageMsg(fmt.Sprintf("[%s] UDP 模式：固定节点 %s 只作为首选，不可用时自动轮换其他 UDP 节点", label, opts.openvpnNodePin))
+	}
+	if opts.openvpnNodePin != "" && !selectedPin {
+		stageMsg(fmt.Sprintf("[%s] 固定节点 %s 不在当前模式下可用的节点列表中，本次按排序自动选点", label, opts.openvpnNodePin))
 	}
 	if pinned {
 		// A pin means "connect to THIS relay, or tell me you could not". Only
@@ -943,7 +1023,7 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 		// 默认过滤已在上面移除 UDP；这里保留入口防线，旧调用绕过界面时
 		// 仍不能用实验传输冒充已支持的稳定路径。
 		if proto := ovpnProtoOf(relays[0]); !openvpnTransportAllowed(proto, opts.openvpnAllowUDP) {
-			return fmt.Errorf("固定节点 %s 使用 UDP 传输；当前默认仅启用 TCP，请在出口地区窗口打开“UDP实验”后再试",
+			return fmt.Errorf("固定节点 %s 使用 UDP 传输；当前未开启“UDP模式”，请在出口地区窗口打开后再试",
 				opts.openvpnNodePin)
 		}
 		for _, ce := range cands {
@@ -980,12 +1060,34 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 	relayChecked := map[string]bool{}
 	relayReachable := false
 	pinGaveUp := false
-	// pathProven records that some candidate in this run answered definitively —
-	// it completed a handshake, or the relay rejected the credentials, or its
-	// port dialled through the carrier. Once that is true a relay that stays
-	// silent is dead rather than slow, so later candidates get the shorter
-	// handshake window instead of 32 more seconds each.
+	// pathProven 记录本次运行已经得到 OpenVPN 层的确切应答（认证被拒绝）。
+	// 此时后续沉默的中继更可能是真不可用，可以使用较短握手窗口；TCP 端口
+	// 能拨通并不能证明 UDP OpenVPN 路径有效，不能用来缩短 UDP 的窗口。
 	pathProven := false
+	// 自动模式曾验证可传数据、但速度低于门槛的节点先记住。若更快候选都
+	// 失败，循环结束后回退到其中速度最高者；慢但可用远好于误报全部失败。
+	var slowFallback *openvpnSlowFallback
+	acceptResult := func(state clientState, node vpnGateNode) error {
+		clearVPNGateFailure(node.id())
+		rememberLastGoodVPNGate(node)
+		if err := saveState(state); err != nil {
+			fmt.Fprintln(os.Stderr, errPal.warn("state not persisted: "+err.Error()))
+		}
+		stageMsg(fmt.Sprintf("[%s] 连接成功（出口 = VPN Gate %s）", label, node.CountryShort))
+		if opts.openvpnNodePin != "" && node.id() != opts.openvpnNodePin {
+			stageMsg(fmt.Sprintf("[%s] 注意：固定节点 %s 本次未能连接，实际出口 = %s（你的固定选择仍保留）",
+				label, opts.openvpnNodePin, node.id()))
+		}
+		if opts.openvpnRegion != "" && !strings.EqualFold(node.CountryShort, opts.openvpnRegion) {
+			stageMsg(fmt.Sprintf("[%s] 注意：所选地区 %s 的节点都没连上，本次已改用 %s",
+				label, opts.openvpnRegion, node.CountryShort))
+		}
+		fmt.Fprintln(os.Stderr, errPal.ok(state.statusLine()))
+		if !opts.noGuard {
+			ensureSessionGuard(state)
+		}
+		return nil
+	}
 	{
 		for _, pr := range pairs {
 			if tried >= maxAttempts {
@@ -1059,6 +1161,10 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 					// it behind everything else — and spend the next attempt on a
 					// different relay.
 					lastErr = serr
+					// 完整数据面已经测出速度，当前路径显然真实可用；后续候选用
+					// 较短握手窗口，避免慢节点之后的沉默节点继续耗尽 32 秒。
+					pathProven = true
+					slowFallback = pickOpenVPNSlowFallback(slowFallback, ce, node, slow.bps)
 					slowRejects++
 					stageMsg(fmt.Sprintf("[%s] 出口速度过慢（≈%d KB/s），换下一个中继…", label, slow.bps/1024))
 					if slowRejects >= openvpnSpeedRetries {
@@ -1066,6 +1172,15 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 						stageMsg(fmt.Sprintf("[%s] 已连续 %d 个中继偏慢，后续优先保持连接、不再因速度换节点", label, slowRejects))
 					}
 					continue
+				}
+				if openvpnFailureProvesHandshake(serr) {
+					// 预热已拿到 OpenVPN 层真实应答，随后验证失败只说明当前底座
+					// 这条路径不能稳定承载；它不能证明其他 UDP 底座也无效。记录
+					// 路径证据以缩短后续窗口，但继续完整轮换。
+					pathProven = true
+					baseChecked[ce.Endpoint] = true
+					relayChecked[node.id()] = true
+					stageMsg(fmt.Sprintf("[%s] OpenVPN 握手已真实到达中继；后续候选使用缩短窗口，并继续验证其余基础端点…", label))
 				}
 				// A dead base endpoint fails EVERY relay identically, and a
 				// WireGuard tunnel to a dead peer still "starts" — so the relay
@@ -1091,67 +1206,41 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 				// an address that is simply gone.
 				if !relayChecked[node.id()] {
 					relayChecked[node.id()] = true
-					stageMsg(fmt.Sprintf("[%s] 自检中继 %s 的端口能否从底座拨通…", label, node.id()))
-					if rerr := probeRelayThroughCarrier(ctx, opts, ce, run, node.endpoint()); rerr != nil {
-						if ctx.Err() != nil {
-							return ctx.Err()
+					if !openvpnTCPPortProbeApplies(ovpnProtoOf(node)) {
+						// UDP 节点不能用 TCP SOCKS 端口探测判定“已下线”或“路径已证明”。
+						// 不同 WARP 底座可能落在不同转发路径，必须让其余底座实际尝试握手。
+						stageMsg(fmt.Sprintf("[%s] %s 是 UDP 中继，TCP 端口自检不能代表 UDP 握手；继续尝试其余基础端点…", label, node.id()))
+					} else {
+						stageMsg(fmt.Sprintf("[%s] 自检中继 %s 的端口能否从底座拨通…", label, node.id()))
+						if rerr := probeRelayThroughCarrier(ctx, opts, ce, run, node.endpoint()); rerr != nil {
+							if ctx.Err() != nil {
+								return ctx.Err()
+							}
+							deadRelay[i] = true
+							lastErr = rerr
+							markVPNGateFailed(node.id())
+							if pinned {
+								stageMsg(fmt.Sprintf("[%s] %v —— 固定节点已下线，按你的固定选择停止", label, rerr))
+								return fmt.Errorf("connect failed: 固定节点 %s 从底座拨不通（%v）。这不是慢，是中继已下线，请在节点列表里换一个；固定设置仍保留",
+									node.id(), rerr)
+							}
+							stageMsg(fmt.Sprintf("[%s] %v，跳过该中继", label, rerr))
+							continue
 						}
-						deadRelay[i] = true
-						lastErr = rerr
-						markVPNGateFailed(node.id())
-						if pinned {
-							stageMsg(fmt.Sprintf("[%s] %v —— 固定节点已下线，按你的固定选择停止", label, rerr))
-							return fmt.Errorf("connect failed: 固定节点 %s 从底座拨不通（%v）。这不是慢，是中继已下线，请在节点列表里换一个；固定设置仍保留",
-								node.id(), rerr)
-						}
-						stageMsg(fmt.Sprintf("[%s] %v，跳过该中继", label, rerr))
-						continue
+						stageMsg(fmt.Sprintf("[%s] 中继 %s 的 TCP 端口可拨通，失败在 OpenVPN 握手阶段，换下一个基础端点…", label, node.id()))
+						relayReachable = true
 					}
-					stageMsg(fmt.Sprintf("[%s] 中继 %s 可拨通，失败在握手阶段，换下一个基础端点…", label, node.id()))
-					relayReachable = true
-					// The port dialled through the carrier, so the path works
-					// and later silent relays are dead rather than slow.
-					pathProven = true
 				}
-				if pinned && relayReachable && tried >= 2 {
-					// Two carriers were enough to prove the relay answers and the
-					// handshake still fails. The remaining carriers would repeat
-					// the same 37s attempt — a dead relay is dead on every
-					// carrier, and the user's pin says not to go looking for
-					// another one.
+				if pinned && openvpnPinnedCanStopAfterTCPProbe(ovpnProtoOf(node), relayReachable, tried) {
+					// 仅 TCP 中继沿用该提前结束优化：已有两个底座能连到中继 TCP
+					// 端口但 OpenVPN 握手失败。UDP 不进入此分支，因为 TCP 端口
+					// 可拨通不能证明 UDP 路径不可用，必须把其余底座都实际试完。
 					stageMsg(fmt.Sprintf("[%s] 中继可拨通但握手始终不成功，不再更换基础端点", label))
 					break
 				}
 			}
 			if serr == nil {
-				clearVPNGateFailure(node.id())
-				rememberLastGoodVPNGate(node)
-				if err := saveState(state); err != nil {
-					fmt.Fprintln(os.Stderr, errPal.warn("state not persisted: "+err.Error()))
-				}
-				stageMsg(fmt.Sprintf("[%s] 连接成功（出口 = VPN Gate %s）", label, node.CountryShort))
-				// A pin that could not connect must not look like it was used:
-				// name the relay that actually carried the session, and keep the
-				// user's pick in settings instead of silently unpinning it.
-				if opts.openvpnNodePin != "" && node.id() != opts.openvpnNodePin {
-					stageMsg(fmt.Sprintf("[%s] 注意：固定节点 %s 本次未能连接，实际出口 = %s（你的固定选择仍保留）",
-						label, opts.openvpnNodePin, node.id()))
-				}
-				// Say it out loud when the session landed somewhere else: the
-				// region is a preference, so a fallback is legitimate — but a
-				// silent one looks like the selector is broken.
-				if opts.openvpnRegion != "" && !strings.EqualFold(node.CountryShort, opts.openvpnRegion) {
-					stageMsg(fmt.Sprintf("[%s] 注意：所选地区 %s 的节点都没连上，本次已改用 %s",
-						label, opts.openvpnRegion, node.CountryShort))
-				}
-				fmt.Fprintln(os.Stderr, errPal.ok(state.statusLine()))
-				// Reaching here with tunMode means the process is already
-				// elevated (every entry point refuses otherwise), so there is
-				// nothing to warn about.
-				if !opts.noGuard {
-					ensureSessionGuard(state)
-				}
-				return nil
+				return acceptResult(state, node)
 			}
 			lastErr = serr
 			fmt.Fprintln(os.Stderr, errPal.warn(fmt.Sprintf("组合 %s + %s: %v", ce.Endpoint, node.id(), serr)))
@@ -1177,6 +1266,25 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 					label, node.id(), len(cands)))
 			}
 		}
+	}
+	// 更快候选全部失败时，已完整通过数据面的偏慢节点是最可靠兜底。
+	// 它是真实可用连接，不应因速度门槛被丢弃后向用户报告“全部组合失败”。
+	if slowFallback != nil {
+		stageMsg(fmt.Sprintf("[%s] 未找到更快的可用节点，回退到已验证可用的偏慢节点 %s（≈%d KB/s）…",
+			label, slowFallback.node.id(), slowFallback.bps/1024))
+		fallbackOpts := opts
+		fallbackOpts.openvpnNode = &slowFallback.node
+		fallbackOpts.openvpnAcceptSlow = true
+		fallbackOpts.openvpnWarmupBudget = openvpnFallbackWarmupBudget()
+		state, serr := startAndVerify(ctx, fallbackOpts, slowFallback.ce, run, bin, cDir, label, nil)
+		if serr == nil {
+			return acceptResult(state, slowFallback.node)
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		lastErr = serr
+		stageMsg(fmt.Sprintf("[%s] 偏慢兜底节点 %s 复验失败：%v", label, slowFallback.node.id(), serr))
 	}
 	// Every combination failed: the snapshot may be stale on both axes. One
 	// fresh scan and a forced VPN Gate refetch, then report honestly.
@@ -1699,6 +1807,19 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 		}
 		return clientState{}, err
 	}
+	if opts.tunMode {
+		// WaitReady 只看 REST API；mihomo 可能在 WinTUN 尚未创建时就开始响应。
+		// 此时提前预热会完成握手，但随后的 HTTPS 验证与失败停止会打断核心
+		// 自己的 Wintun 冲突重试。必须先确认接口与默认路由真实就绪。
+		stageMsg(fmt.Sprintf("[%s] 等待 TUN 适配器 %s 与默认路由就绪…", label, opts.tunDevice))
+		tunCtx, cancelTun := context.WithTimeout(ctx, tunAdapterReadyWait)
+		tunErr := waitForRunningTunAdapter(tunCtx, opts.tunDevice)
+		cancelTun()
+		if tunErr != nil {
+			_ = c.Stop()
+			return clientState{}, fmt.Errorf("TUN 适配器未就绪: %w", tunErr)
+		}
+	}
 	stageMsg(fmt.Sprintf("[%s] 隧道就绪，开始数据面验证…", label))
 	if afterReady != nil {
 		if err := afterReady(); err != nil {
@@ -1754,7 +1875,11 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 	probe, perr := verifyTunnel(opts, func(msg string) { stageMsg(fmt.Sprintf("[%s] %s", label, msg)) })
 	if perr != nil {
 		_ = c.Stop()
-		return clientState{}, fmt.Errorf("数据面验证失败: %w", perr)
+		verr := fmt.Errorf("数据面验证失败: %w", perr)
+		if opts.openvpnMode {
+			return clientState{}, &openvpnPostHandshakeError{err: verr}
+		}
+		return clientState{}, verr
 	}
 
 	// A relay that passed every data-plane check can still be unusable: the
