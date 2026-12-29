@@ -9,8 +9,17 @@ permissions:
   contents: write
 
 jobs:
-  update-nodes:
-    runs-on: ubuntu-latest
+  fetch-vantage:
+    name: Fetch VPN Gate from ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+          - macos-latest
 
     steps:
       - name: Checkout default branch
@@ -19,61 +28,96 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.22'
+          go-version-file: go.mod
           cache: false
 
-      - name: Run vpnpool with retry and validation
-        id: fetch
+      - name: Fetch this runner's API view
+        shell: bash
         run: |
-          MAX_RETRIES=3
-          RETRY_DELAY=15
-          SUCCESS=false
-
-          for ((i=1; i<=MAX_RETRIES; i++)); do
-            echo "Attempt $i of $MAX_RETRIES: fetching VPN Gate nodes..."
-            if go run tools/vpnpool/main.go -out /tmp/nodes.json; then
-              if [ -s /tmp/nodes.json ] && jq -e '.nodes | length > 0' /tmp/nodes.json >/dev/null 2>&1; then
-                NODE_COUNT=$(jq '.nodes | length' /tmp/nodes.json)
-                echo "Successfully fetched valid nodes.json ($NODE_COUNT nodes)."
-                SUCCESS=true
-                break
-              else
-                echo "Warning: Output file is empty or contains 0 nodes."
-              fi
-            else
-              echo "Warning: vpnpool execution failed on attempt $i."
+          set -euo pipefail
+          rm -f nodes.json
+          for attempt in 1 2 3; do
+            echo "Runner view attempt $attempt: fetching VPN Gate nodes..."
+            if go run ./tools/vpnpool -out nodes.json && test -s nodes.json; then
+              echo "Fetched non-empty snapshot from ${{ runner.os }}"
+              exit 0
             fi
-
-            if [ $i -lt $MAX_RETRIES ]; then
-              echo "Waiting ${RETRY_DELAY}s before next retry..."
-              sleep $RETRY_DELAY
+            if [ "$attempt" -lt 3 ]; then
+              sleep 15
             fi
           done
+          echo "::error::Failed to fetch a non-empty VPN Gate snapshot from ${{ runner.os }}"
+          exit 1
 
-          if [ "$SUCCESS" == "true" ]; then
-            echo "fetched=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::All $MAX_RETRIES attempts failed. Retaining previous nodes.json on pool branch without email alert."
-            echo "fetched=false" >> "$GITHUB_OUTPUT"
-          fi
+      - name: Upload runner snapshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: vpnpool-${{ matrix.os }}
+          path: nodes.json
+          retention-days: 1
+          if-no-files-found: error
+
+  merge-publish:
+    name: Merge independent runner views and publish
+    needs: fetch-vantage
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout tool source
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Download all runner snapshots
+        uses: actions/download-artifact@v4
+        with:
+          pattern: vpnpool-*
+          path: vantages
+
+      - name: Merge and validate the multi-vantage snapshot
+        shell: bash
+        run: |
+          set -euo pipefail
+          go run ./tools/vpnpool -merge-dir vantages -out "$RUNNER_TEMP/merged-nodes.json"
+
+          python3 - "$RUNNER_TEMP/merged-nodes.json" <<'PY'
+          import json, pathlib, sys
+          data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          nodes = data.get("nodes") or []
+          protos = {}
+          countries = set()
+          for n in nodes:
+              protos[n.get("proto", "tcp")] = protos.get(n.get("proto", "tcp"), 0) + 1
+              if n.get("country_short"):
+                  countries.add(n["country_short"])
+          print(f"merged pool: {len(nodes)} relays, {len(countries)} countries, protocols={protos}")
+          if len(nodes) < 20:
+              sys.exit("refusing to publish a merged pool with fewer than 20 relays")
+          PY
 
       - name: Force overwrite nodes.json on pool branch
-        if: steps.fetch.outputs.fetched == 'true'
+        shell: bash
         run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "actions@github.local"
 
           git checkout --orphan pool
           git rm -rf . || true
 
-          cp /tmp/nodes.json ./nodes.json
+          cp "$RUNNER_TEMP/merged-nodes.json" ./nodes.json
           git add nodes.json
           git commit -m "chore: update nodes.json [skip ci]"
           git push --force origin pool
 
       - name: Verify published nodes.json endpoint
-        if: steps.fetch.outputs.fetched == 'true'
+        shell: bash
         run: |
+          set -euo pipefail
           sleep 5
 
           HOST_PREFIX="https://raw."
@@ -81,19 +125,20 @@ jobs:
           RAW_URL="${HOST_PREFIX}${HOST_DOMAIN}/${{ github.repository }}/pool/nodes.json"
           echo "Verifying endpoint: $RAW_URL"
 
-          HTTP_CODE=$(curl -sSL -w "%{http_code}" -o /tmp/verify.json --retry 3 --retry-delay 5 "$RAW_URL")
+          HTTP_CODE=$(curl -sSL -w "${http_code}" -o /tmp/verify.json --retry 3 --retry-delay 5 "$RAW_URL")
 
           if [ "$HTTP_CODE" -eq 200 ] && jq -e '.nodes | length > 0' /tmp/verify.json >/dev/null 2>&1; then
             VERIFIED_COUNT=$(jq '.nodes | length' /tmp/verify.json)
             UPDATED_AT=$(jq -r '.at' /tmp/verify.json)
-            echo "✅ Verification passed! HTTP $HTTP_CODE | Nodes: $VERIFIED_COUNT | Timestamp: $UPDATED_AT"
+            echo "Verification passed: HTTP $HTTP_CODE | Nodes: $VERIFIED_COUNT | Timestamp: $UPDATED_AT"
           else
             echo "::warning::Endpoint verification returned HTTP $HTTP_CODE or invalid JSON (CDN edge cache may still be propagating)."
           fi
 
       - name: Purge and warm up jsDelivr CDN cache
-        if: steps.fetch.outputs.fetched == 'true'
+        shell: bash
         run: |
+          set -euo pipefail
           PURGE_HOST="https://purge."
           CDN_HOST="https://cdn."
           DOMAIN="jsdelivr.net/gh/${{ github.repository }}@pool/nodes.json"
@@ -103,10 +148,10 @@ jobs:
           sleep 3
 
           echo "Warming up CDN endpoint..."
-          CDN_CODE=$(curl -sSL -w "%{http_code}" -o /tmp/cdn_verify.json "${CDN_HOST}${DOMAIN}")
+          CDN_CODE=$(curl -sSL -w "${http_code}" -o /tmp/cdn_verify.json "${CDN_HOST}${DOMAIN}")
           if [ "$CDN_CODE" -eq 200 ] && jq -e '.nodes | length > 0' /tmp/cdn_verify.json >/dev/null 2>&1; then
             CDN_AT=$(jq -r '.at' /tmp/cdn_verify.json)
-            echo "✅ CDN warm-up passed! HTTP $CDN_CODE | CDN Timestamp: $CDN_AT"
+            echo "CDN warm-up passed: HTTP $CDN_CODE | CDN Timestamp: $CDN_AT"
           else
             echo "::warning::CDN warm-up returned HTTP $CDN_CODE"
           fi
