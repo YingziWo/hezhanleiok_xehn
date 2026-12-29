@@ -169,7 +169,7 @@ jobs:
           RAW_URL="${HOST_PREFIX}${HOST_DOMAIN}/${{ github.repository }}/pool/nodes.json"
           echo "Verifying endpoint: $RAW_URL"
 
-          HTTP_CODE=$(curl -sSL -w "${http_code}" -o /tmp/verify.json --retry 3 --retry-delay 5 "$RAW_URL")
+          HTTP_CODE=$(curl -sSL -w '%{http_code}' -o /tmp/verify.json --retry 3 --retry-delay 5 "$RAW_URL")
 
           if [ "$HTTP_CODE" -eq 200 ] && jq -e '.nodes | length > 0' /tmp/verify.json >/dev/null 2>&1; then
             VERIFIED_COUNT=$(jq '.nodes | length' /tmp/verify.json)
@@ -192,7 +192,7 @@ jobs:
           sleep 3
 
           echo "Warming up CDN endpoint..."
-          CDN_CODE=$(curl -sSL -w "${http_code}" -o /tmp/cdn_verify.json "${CDN_HOST}${DOMAIN}")
+          CDN_CODE=$(curl -sSL -w '%{http_code}' -o /tmp/cdn_verify.json "${CDN_HOST}${DOMAIN}")
           if [ "$CDN_CODE" -eq 200 ] && jq -e '.nodes | length > 0' /tmp/cdn_verify.json >/dev/null 2>&1; then
             CDN_AT=$(jq -r '.at' /tmp/cdn_verify.json)
             echo "CDN warm-up passed: HTTP $CDN_CODE | CDN Timestamp: $CDN_AT"
