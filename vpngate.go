@@ -30,6 +30,10 @@ const (
 	vpnGateAPIURL    = "https://www.vpngate.net/api/iphone/"
 	vpnGateHost      = "www.vpngate.net"
 	vpnGateCacheName = "vpngate-nodes-v2.json"
+	// vpnGateUDOCacheName 是正式“仅 UDP”模式专用快照。它与混合池完全分离，
+	// 写入前和读取后都过滤传输类型，保证文件内不会因手工编辑或旧内容混入
+	// TCP 中继。文件名以 vpngate- 开头，受 .gitignore 与打包泄漏检查保护。
+	vpnGateUDOCacheName = "vpngate-udp-nodes.json"
 	// vpnGateUnderlayName remembers the last WARP endpoint that carried a
 	// successful fetch, so the fallback does not depend on a fresh scan cache
 	// being present (same role as the Android client's last-endpoint.json).
@@ -647,22 +651,47 @@ func normalizeOVPNProto(v string) string {
 
 // vpnGateCacheFile is the on-disk list with its fetch time.
 type vpnGateCacheFile struct {
+	Scope string        `json:"scope,omitempty"`
 	At    time.Time     `json:"at"`
 	Nodes []vpnGateNode `json:"nodes"`
 }
 
 func vpnGateCachePath() (string, error) {
+	return vpnGateCachePathFor(false)
+}
+
+func vpnGateCachePathFor(udpOnly bool) (string, error) {
 	d, err := appDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(d, vpnGateCacheName), nil
+	name := vpnGateCacheName
+	if udpOnly {
+		name = vpnGateUDOCacheName
+	}
+	return filepath.Join(d, name), nil
 }
 
-// loadVPNGateCache returns the cached list and its age. A missing or corrupt
-// file is not an error: it just means "nothing cached yet".
-func loadVPNGateCache() ([]vpnGateNode, time.Time) {
-	p, err := vpnGateCachePath()
+// filterVPNGateCacheNodes 只做节点池范围过滤。UDP 专用池在读写两端都执行，
+// 防止损坏、旧版本或手工修改把 TCP 节点带入正式仅 UDP 路径；关闭模式仍
+// 使用原来的混合池，兼容现有行为。
+func filterVPNGateCacheNodes(nodes []vpnGateNode, udpOnly bool) []vpnGateNode {
+	if !udpOnly {
+		return nodes
+	}
+	out := make([]vpnGateNode, 0, len(nodes))
+	for _, n := range nodes {
+		if openvpnTransportExperimental(n.transport()) {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// loadVPNGateCacheFor 返回选定模式自己的快照。旧 UDP 文件或缺少 scope 的
+// 文件不会被当作可信 UDP 池：宁可触发重新扫描，也不让 TCP 候选混进去。
+func loadVPNGateCacheFor(udpOnly bool) ([]vpnGateNode, time.Time) {
+	p, err := vpnGateCachePathFor(udpOnly)
 	if err != nil {
 		return nil, time.Time{}
 	}
@@ -674,19 +703,40 @@ func loadVPNGateCache() ([]vpnGateNode, time.Time) {
 	if json.Unmarshal(raw, &f) != nil {
 		return nil, time.Time{}
 	}
-	return f.Nodes, f.At
+	if udpOnly && !strings.EqualFold(strings.TrimSpace(f.Scope), "udp") {
+		return nil, time.Time{}
+	}
+	return filterVPNGateCacheNodes(f.Nodes, udpOnly), f.At
 }
 
-func saveVPNGateCache(nodes []vpnGateNode) {
-	p, err := vpnGateCachePath()
+// loadVPNGateCache 是混合池兼容入口，既有调用和测试含义保持不变。
+func loadVPNGateCache() ([]vpnGateNode, time.Time) {
+	return loadVPNGateCacheFor(false)
+}
+
+func saveVPNGateCacheFor(nodes []vpnGateNode, at time.Time, udpOnly bool) {
+	p, err := vpnGateCachePathFor(udpOnly)
 	if err != nil {
 		return
 	}
-	raw, err := json.MarshalIndent(vpnGateCacheFile{At: time.Now(), Nodes: nodes}, "", "  ")
+	nodes = filterVPNGateCacheNodes(nodes, udpOnly)
+	if at.IsZero() {
+		at = time.Now()
+	}
+	f := vpnGateCacheFile{At: at, Nodes: nodes}
+	if udpOnly {
+		f.Scope = "udp"
+	}
+	raw, err := json.MarshalIndent(f, "", "  ")
 	if err != nil {
 		return
 	}
 	_ = os.WriteFile(p, raw, 0o600)
+}
+
+// saveVPNGateCache 保存原有混合池；UDP-only 路径必须调用 For 版本。
+func saveVPNGateCache(nodes []vpnGateNode) {
+	saveVPNGateCacheFor(nodes, time.Now(), false)
 }
 
 // capVPNGatePool is the last step before a snapshot is saved and shown: stamp
@@ -839,7 +889,13 @@ func saveVPNGateUnderlay(endpoint string) {
 // to it. force skips the cache entirely — a retry after every relay failed must
 // not re-pick the same stale nodes.
 func vpnGateNodesFor(ctx context.Context, results []cachedEndpoint, run protoRun, force bool) ([]vpnGateNode, error) {
-	nodes, at := loadVPNGateCache()
+	return vpnGateNodesForMode(ctx, results, run, force, false)
+}
+
+// vpnGateNodesForMode 按模式读取/刷新独立节点池。udpOnly=true 时只命中
+// vpngate-udp-nodes.json，实时拉取结果也先过滤再落盘；关闭时沿用混合池。
+func vpnGateNodesForMode(ctx context.Context, results []cachedEndpoint, run protoRun, force, udpOnly bool) ([]vpnGateNode, error) {
+	nodes, at := loadVPNGateCacheFor(udpOnly)
 	if !force && len(nodes) > 0 && time.Since(at) < vpnGateCacheTTL {
 		return nodes, nil
 	}
@@ -853,6 +909,9 @@ func vpnGateNodesFor(ctx context.Context, results []cachedEndpoint, run protoRun
 		vpnGateCloudRoute(),
 		vpnGateCSVRoute("直连", fetchVPNGateDirect),
 	}, vpnGateRaceGrace, nil)
+	if udpOnly {
+		fresh = filterVPNGateCacheNodes(fresh, true)
+	}
 	derr := error(nil)
 	if len(rerrs) > 0 {
 		derr = rerrs[0]
@@ -877,19 +936,26 @@ func vpnGateNodesFor(ctx context.Context, results []cachedEndpoint, run protoRun
 			}
 		}
 	}
+	if udpOnly {
+		fresh = filterVPNGateCacheNodes(fresh, true)
+	}
 	if len(fresh) == 0 {
 		if len(nodes) > 0 {
 			stageMsg("VPN Gate 获取失败，使用缓存节点列表")
 			return nodes, nil
 		}
 		if err == nil {
-			err = fmt.Errorf("VPN Gate 节点列表为空")
+			if udpOnly {
+				err = fmt.Errorf("VPN Gate 当前没有 UDP 节点")
+			} else {
+				err = fmt.Errorf("VPN Gate 节点列表为空")
+			}
 		}
 		return nil, err
 	}
 	// Replace, never accumulate: this is a snapshot of a live list.
 	fresh = capVPNGatePool(fresh)
-	saveVPNGateCache(fresh)
+	saveVPNGateCacheFor(fresh, time.Now(), udpOnly)
 	return fresh, nil
 }
 
@@ -1420,19 +1486,15 @@ func vpnGateCandidates(ctx context.Context, nodes []vpnGateNode, region, pin str
 	return ordered
 }
 
-// filterVPNGateRelaysByTransport 在默认模式下彻底移除 UDP 中继；只有用户
-// 显式打开 UDP 实验开关才保留它们。此函数不接收 pin 例外，避免旧设置里的
-// UDP 固定节点绕过默认安全边界；关闭过滤器时界面会同时清除 UDP pin。
-func filterVPNGateRelaysByTransport(nodes []vpnGateNode, allowUDP bool) []vpnGateNode {
-	if allowUDP {
-		return nodes
-	}
+// filterVPNGateRelaysByTransport 是正式模式边界：关闭“仅 UDP”时只保留
+// TCP 中继；开启时只保留 UDP 中继，不再把 TCP 与 UDP 混在同一候选列表。
+// 该函数不接受 pin 例外，旧设置中的 TCP pin 不能穿透 UDP 专用池。
+func filterVPNGateRelaysByTransport(nodes []vpnGateNode, udpOnly bool) []vpnGateNode {
 	out := make([]vpnGateNode, 0, len(nodes))
 	for _, n := range nodes {
-		if openvpnTransportExperimental(n.transport()) {
-			continue
+		if openvpnTransportExperimental(n.transport()) == udpOnly {
+			out = append(out, n)
 		}
-		out = append(out, n)
 	}
 	return out
 }
