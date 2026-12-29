@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -39,5 +40,24 @@ func TestMergeSnapshotsDirUnionsIndependentVantages(t *testing.T) {
 	}
 	if count != 2 || len(got) != 2 {
 		t.Fatalf("合并结果错误：vantages=%d nodes=%v", count, got)
+	}
+}
+
+// TestUpdateWorkflowUsesCurlFormatForHTTPCode 防止 curl -w 的 %{http_code}
+// 被误写成 shell 变量 ${http_code}；后者在 set -u 下会使云工作流失败。
+func TestUpdateWorkflowUsesCurlFormatForHTTPCode(t *testing.T) {
+	raw, err := os.ReadFile("../../.github/workflows/update-vpnpool.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	if strings.Contains(text, "${http_code}") {
+		t.Fatal("curl -w 不能使用未定义的 shell 变量 ${http_code}")
+	}
+	if got := strings.Count(text, "%{http_code}"); got < 2 {
+		t.Fatalf("raw 与 CDN 验证都应使用 curl 格式串，实际出现 %d 次", got)
+	}
+	if strings.Contains(text, "upload-artifact") || strings.Contains(text, "download-artifact") {
+		t.Fatal("update-vpnpool 不应再上传或下载 Artifact")
 	}
 }
