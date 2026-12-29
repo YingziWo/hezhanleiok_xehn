@@ -1,13 +1,13 @@
 // Command vpnpool publishes the current VPN Gate node list as nodes.json.
 //
-// What this is: one same-run snapshot merged from several independent network
-// vantage points. GitHub 的 Ubuntu、Windows、macOS runner 分别请求同一时刻的
-// VPN Gate，再把结果按 IP+协议+端口去重后发布到 pool 分支。
+// What this is: one same-run snapshot merged from independent network egress
+// views. update-vpnpool 在同一 Ubuntu runner 先直连抓一份，再经临时 WARP
+// 代理抓第二份，按 IP+协议+端口去重后只发布最终 nodes.json。
 //
 // What this is NOT: an accumulation across runs. VPN Gate returns a subset
 // that depends on the requester's source address; desktop XEHN already unions
-// its direct view with a second egress view. The update workflows reproduce
-// that design with different runner egresses. A relay absent from this run's
+// its direct view with a second egress view. The update workflow reproduces
+// that design with a temporary WARP proxy. A relay absent from this run's
 // snapshots is not carried forward from yesterday.
 //
 // So why does this exist at all? Reachability. The client cannot always fetch
@@ -86,7 +86,7 @@ const (
 func main() {
 	out := flag.String("out", "nodes.json", "output path")
 	proxy := flag.String("proxy", "", "optional HTTP proxy for the API fetch, e.g. http://127.0.0.1:10808")
-	mergeDir := flag.String("merge-dir", "", "merge snapshot JSON files produced by independent egress runners")
+	mergeDir := flag.String("merge-dir", "", "merge direct and alternate-egress snapshot JSON files")
 	flag.Parse()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
@@ -98,9 +98,8 @@ func main() {
 		err      error
 	)
 	if *mergeDir != "" {
-		// GitHub 托管的不同操作系统 runner 具有不同出口地址。各自抓一份
-		// 同一轮 API 结果后在此按协议+地址+端口合并，等价于桌面端把主出口
-		// 与第二出口视角合并；绝不读取旧 pool 累积历史节点。
+		// 直连与 WARP 在同一任务、同一轮抓取，在此按协议+地址+端口合并，
+		// 等价于桌面端把主出口与第二出口视角合并；绝不读取旧 pool 累积节点。
 		fresh, vantages, err = mergeSnapshotsDir(*mergeDir)
 	} else {
 		var client *http.Client
@@ -217,7 +216,7 @@ func fetchOne(ctx context.Context, client *http.Client, url string) ([]node, err
 	return nodes, nil
 }
 
-// mergeSnapshotsDir 读取 workflow 下载的各出口快照并合并。文件按字典序
+// mergeSnapshotsDir 读取直连与 WARP 的出口快照并合并。文件按字典序
 // 处理，保证同一组输入得到稳定输出；空快照不参与合并，但会明确记录。
 func mergeSnapshotsDir(dir string) ([]node, int, error) {
 	var lists [][]node
