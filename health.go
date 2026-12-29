@@ -317,7 +317,7 @@ func optionsFromState(st clientState) options {
 		// exact silent swap the pinned-failure dialog exists to prevent.
 		settings := loadSettings()
 		opts.openvpnNodePin = settings.OpenVPNNode
-		opts.openvpnAllowUDP = settings.OpenVPNExperimentalUDP
+		opts.openvpnAllowUDP = settings.OpenVPNUDPOnly
 		// The relay is IPv4-only; a v6 endpoint family would fail verification
 		// on a chain that can never carry it.
 		opts.ipv6 = false
@@ -662,7 +662,7 @@ func repairOpenVPNOnce(ctx context.Context, st clientState, logf func(string)) (
 	// list (rotating past the failed relay via the failure memory) rather than
 	// triggering a network fetch and a fresh TCP measurement behind the user's
 	// back.
-	nodes, err := vpnGateNodesFor(ctx, results, run, false)
+	nodes, err := vpnGateNodesForMode(ctx, results, run, false, opts.openvpnAllowUDP)
 	if err != nil {
 		logf(fmt.Sprintf("修复失败：无法获取 VPN Gate 节点：%v", err))
 		return clientState{}, false
