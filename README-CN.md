@@ -70,15 +70,18 @@ XEHN\
 - Psiphon 独立进程运行，经本机 SOCKS 成为最终出口；主程序不并入其 GPL 代码。
 - 官方二进制仓库当前 Windows 文件为未签名 i686。项目工作流使用 `build-psiphon-sidecar.ps1` 固定上游 `v2.0.44` 源码提交，在独立 Go 模块中构建 amd64 sidecar，从而隔离主程序的 `qpack v0.6.0` 与 Psiphon 的 `qpack v0.4.0`。
 - 本地测试可把自建 sidecar 放为 `core\psiphon-xehn.exe`，程序会优先使用它且不覆盖原装 `psiphon.exe`。
-- 启动时会检查文件、官方配置及 Windows 代码完整性策略；策略探针只创建挂起进程并立即终止，不执行 Psiphon 代码。
-- 自建 sidecar 与 `xehn.exe` 默认仍为 `NotSigned`。Smart App Control/WDAC 可能阻止未签名程序；项目没有受信任发布证书，预检只能提前说明原因，不能绕过系统策略。
+- 启动时会只读检查文件、官方配置、PE 证书表和 Windows 智能应用控制状态；不创建、挂起或终止任何进程。真正启动时仍由 Windows 校验签名链和企业 WDAC 策略。
+- 自建 sidecar 与 `xehn.exe` 默认仍为 `NotSigned`。`pack.ps1` 可以通过 PFX 和 signtool 同时签名主程序与待打包的 Psiphon sidecar；未提供受信任证书时不伪造签名。Smart App Control/WDAC 可能阻止未签名程序，预检只能提前说明原因，不能绕过系统策略。
 
 ## VPN Gate / OpenVPN 出口
 
 - VPN Gate 节点由志愿者提供，质量和隐私承诺有限，可能出现下线、拥塞、滥用或流量元数据暴露。首页橙色提示仅说明这一事实。
 - 选择器默认只显示并自动选择 TCP 中继。
-- mihomo v1.19.35 的上游 OpenVPN 出站与 `dialer-proxy` 已存在 UDP 路径，配置也能被真实核心 `-t` 接受；但本项目历史上在真实网络测得 UDP 中继握手超时，新版本尚未完成现场验收。因此 UDP 标记为 `UDP实验`，默认关闭。
-- 在节点选择器点击 `UDP实验:关/开` 后，才显示、测速并允许固定 UDP 中继；自动排序仍把 UDP 放在 TCP 后面。关闭实验会清除 UDP 固定节点。CLI 对应 `--openvpn-allow-udp`，默认关闭。
+- 2026-12-29 现场使用 mihomo v1.19.36 实测：OpenVPN 出站以 `proto: udp` 拨到固定 VPN Gate UDP 节点，并经由 `dialer-proxy` 指向的 WARP 底座承载；WireGuard+OpenVPN、AWG+OpenVPN、MASQUE H3+OpenVPN 均有 HTTPS/吞吐/DNS 数据面成功记录。日志中的 `[TCP]` 是 mihomo 收到的本机应用连接类型，不是 OpenVPN 到 VPN Gate 的承载协议。MASQUE H2+OpenVPN 尚无成功样本，公共节点仍可能因端口或握手超时单个失败。
+- 节点选择器提供正式的 `UDP模式:关/开`，默认关闭。关闭时只使用 TCP 中继；打开时会从当前已扫描列表剔除 TCP，把 UDP 节点写入独立的 `vpngate-udp-nodes.json`，之后的刷新、连接、健康修复和手动测速都只使用这个仅 UDP 专用池，不再与 TCP 混用。模式切换会清除旧的跨协议固定节点。
+- UDP 模式下点击固定节点表示“优先使用”：程序先尝试该节点，若它在当前尝试预算内无法成功，会继续自动轮换专用池中的其他 UDP 节点，以提高连通性。固定设置保留，便于下次仍优先尝试。CLI 使用 `--openvpn-udp-only`，旧 `--openvpn-allow-udp` 保留为同义别名，两者默认关闭。
+- 设置页“节点排序”与 UDP 专用池联动：UDP 模式开启且节点排序为“速度优先”时，首次建立或刷新得到的 UDP 池会先经受控的真实 OpenVPN 握手与下载测速，再按实测速率排序写入 `vpngate-udp-nodes.json`；关闭节点排序时，刷新所得 UDP 资源直接写入专用缓存，不启动自动测速。自动排序只把已测速或仅握手可用的节点排在前面，超时节点记为“未确认”并保留资源，不删除、不写入连接失败记忆。测速使用 HTTP 入站承载于 UDP OpenVPN 出站，证明 UDP 握手和隧道数据面有效，不等同于原生 SOCKS5 UDP 载荷测试。
+- 自动排序刷新进行期间，首页连接、协议切换重连和分流重连会等待本轮完成，避免连接读取旧的较小快照后重复测速并回写旧结果；正在连接或切换期间也拒绝再启动 VPN Gate 刷新，形成双向互斥。
 - 当前尚未提供导入自有/可信 `.ovpn` 的入口。
 
 ## TUN 与 DNS 守护
@@ -116,7 +119,7 @@ powershell -ExecutionPolicy Bypass -File .\pack.ps1 `
 powershell -ExecutionPolicy Bypass -File .\build-psiphon-sidecar.ps1
 ```
 
-`pack.ps1` 生成 windowsgui 子系统程序，嵌入清单/图标，校验核心与 Geo 数据，排除账号和运行状态，再生成 `dist/XEHN.<version>.zip`。Psiphon 工作流固定在独立模块构建，不使用主仓库 `go.mod` 中的 QUIC/QPACK 版本。
+`pack.ps1` 生成 windowsgui 子系统程序，使用固定版本的 `goversioninfo` 嵌入清单、图标与正式 Windows 版本资源，保留默认符号信息，校验核心与 Geo 数据，排除账号和运行状态，再生成 `dist/XEHN.<version>.zip`。可用 `-BuildStamp yyyyMMdd-HHmm` 固定此时间戳，使同一次源码重建得到相同的 `xehn.exe` 哈希。Psiphon 工作流固定在独立模块构建，不使用主仓库 `go.mod` 中的 QUIC/QPACK 版本。
 
 ## 命令行示例
 
@@ -129,7 +132,7 @@ xehn.exe connect -p awg
 xehn.exe connect -p masque --tun
 xehn.exe connect -p awg --psiphon
 xehn.exe connect -p awg --openvpn
-xehn.exe connect -p awg --openvpn --openvpn-allow-udp   # UDP 实验，默认关闭
+xehn.exe connect -p awg --openvpn --openvpn-udp-only   # 正式仅 UDP 模式，默认关闭
 xehn.exe connect -p wwarp -outer-proto awg -inner-proto wg
 xehn.exe connect -p masque-mm
 xehn.exe list -p wwarp -outer-proto awg -inner-proto wg
