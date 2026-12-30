@@ -39,7 +39,7 @@ XEHN\
 └── README.txt
 ```
 
-运行时在程序目录生成 `warpscout-account.json`、`settings.json`、`state.json`、`cache.json`、`xehn.log` 和 `core\config.yaml` 等文件。不要把本机账号文件复制给另一台设备。
+运行时在程序目录生成 `warpscout-account.json`、`settings.json`、`state.json`、`runtime-resources.json`、`cache.json`、`xehn.log` 和 `core\config.yaml` 等文件。不要把本机账号文件复制给另一台设备。
 
 ## 图形界面
 
@@ -63,6 +63,18 @@ XEHN\
 - DNS 泄漏保护默认且固定开启。TUN 下只对持有默认路由的物理/移动上行做 DNS 守护，设置页显示 `DNS守护已生效`、`DNS守护未生效` 或 `DNS守护有残留`。
 
 `settings.json` 带 `schema_version`，保存采用临时文件 + `Sync` + 原子替换。读取旧结构会记录迁移日志；损坏文件会先备份为 `settings.corrupt-*.bak` 再回退默认值。
+
+`runtime-resources.json` 保存可变上游资源，首次启动时由内嵌可信默认值生成，GUI、CLI 和后台 guard 共用一次初始化得到的只读快照。当前 schema v1 覆盖 VPN Gate 直连 API、VPN Gate pool 镜像、ip-api/ipwho 分类地址、数据面探测源、吞吐主地址与回退源，以及 WARP 主/扩展扫描端口和 MASQUE 端口表。文件缺失或单字段非法时只修复对应字段并原子写回；整份损坏时先备份为 `runtime-resources.corrupt-*.bak`；合法但暂时不可达的 URL 不会被重写。资源文件可修改并保留合法自定义项，但不能关闭 TLS 校验、协议安全约束、DNS 守护、路由或防火墙规则；修改在下次启动生效。
+
+如果启动初始化实际修复了损坏/非法字段，或资源值被合法自定义为不同于默认值，首次进入“日志”页时会在最新可见行追加一条橙色 WARN：“请勿随意变更文件，会影响软件性能和使用。”同一启动轮只追加一次。首次正常生成默认文件或稳定默认文件不会显示该告警。
+
+GUI 运行期间每约 2 秒只读比较资源文件内容和新增损坏备份。运行中删除、破坏或合法改写文件时，主实例会即时调用同一修复器并把橙色 WARN 追加到当前日志末尾；其他实例创建的新 `.corrupt-*.bak` 也会被主实例发现。为避免连接中途改变协议，运行中的内存参数快照不会热更新，合法新值在下次启动生效。
+
+`tunables.warp` 已开放 WARP/MASQUE 连接尝试上限、提前停止数、验证重试间隔、最低下行 Bps、速度重试次数、确认下载字节数/超时、MASQUE 冷启动单源超时/总预算，以及 TUN 适配器就绪等待/轮询间隔。字段名直接标明 `bps`、`bytes`、`seconds`、`ms` 单位；超范围字段回落默认，MASQUE 预算小于单源超时或 TUN 轮询不小于等待时间时成对回落默认。Psiphon、VPN Gate 专用调优和健康守护参数仍留在后续批次。
+
+`tunables.vpngate` 已开放缓存/失败记忆/最近成功/速度记忆 TTL、最大节点数、解析上限、单次连接候选数、订阅前站数、直连/代理/分类超时、TCP 探测并发与超时、race grace、云端 pool 超时与最大年龄。`parse_cap` 必须不小于 `max_nodes`、`connect_nodes` 不得大于 `max_nodes`，约束矛盾时三项成组回落默认；单位均写入字段名。OpenVPN 自动探针、Psiphon 与健康守护参数仍留在后续批次。
+
+`tunables.openvpn_probe` 已开放握手等待、TCP 预检超时、最小下载样本、下载窗口、采样预热/分段、单节点字节、总字节、总上限、单节点超时、手动并发、UDP 自动排序并发和临时 mixed/API 端口。采样、流量、超时、并发、端口跨字段矛盾按相关字段组回落默认；运行中的探针批次串行约束仍由代码保证。
 
 ## Psiphon 出口
 
@@ -110,7 +122,7 @@ XEHN\
 ```powershell
 # 构建 mihomo + 自建 Psiphon sidecar 的便携 ZIP
 powershell -ExecutionPolicy Bypass -File .\pack.ps1 `
-  -Version "v1.1.66-local-test" `
+  -Version "v2.0.0-local-test" `
   -MihomoPath "core\mihomo.exe" `
   -PsiphonExePath "core\psiphon.exe" `
   -PsiphonConfigPath "core\client.config"
