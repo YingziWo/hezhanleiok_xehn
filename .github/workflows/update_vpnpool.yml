@@ -1,7 +1,7 @@
 name: Update VPNPool Nodes
 
 on:
-  #schedule:
+  # schedule:
   #  - cron: '*/30 * * * *'
   workflow_dispatch:
 
