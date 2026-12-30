@@ -107,15 +107,9 @@ func randRange(lo, hi int) int {
 // a restrictive network still has a chance without making every scan pay 50
 // extra per-port timeouts. warpPorts holds what phase 1 found open.
 var (
-	primaryWarpPorts  = []int{2408, 500, 1701, 4500}
-	extendedWarpPorts = []int{
-		854, 859, 864, 878, 880, 890, 891, 894, 903, 908,
-		928, 934, 939, 942, 943, 945, 946, 955, 968, 987,
-		988, 1002, 1010, 1014, 1018, 1070, 1074, 1180, 1387, 1843,
-		2371, 2506, 3138, 3476, 3581, 3854, 4177, 4198, 4233, 5279,
-		5956, 7103, 7152, 7156, 7281, 7559, 8319, 8742, 8854, 8886,
-	}
-	warpPorts = primaryWarpPorts
+	primaryWarpPorts  = append([]int(nil), defaultRuntimeNetworkResources().WarpPrimaryPorts...)
+	extendedWarpPorts = append([]int(nil), defaultRuntimeNetworkResources().WarpExtendedPorts...)
+	warpPorts         = primaryWarpPorts
 )
 
 // -sweep-ports: "open" keeps phase 1 and sweeps the ports it found, "all" skips
