@@ -26,7 +26,7 @@ import (
 // routes — a WARP tunnel, a subscription front — stay as sequential fallbacks,
 // because building one is not something to do speculatively on every refresh.
 
-const (
+var (
 	// vpnGateRaceGrace is how long the race keeps collecting after the first
 	// success. Long enough for a second source to add relays, short enough that
 	// the user never notices it: the list is already painted when it elapses.
@@ -57,11 +57,7 @@ const (
 // so it is the "reachable but possibly minutes old" fallback. raw.githubusercontent
 // is last because it is blocked on exactly the networks this route exists to
 // serve — it only works once the tunnel is already up.
-var vpnGatePoolURLs = []string{
-	"https://ghproxy.net/https://raw.githubusercontent.com/hezhanleiok/xehn/pool/nodes.json",
-	"https://cdn.jsdelivr.net/gh/hezhanleiok/xehn@pool/nodes.json",
-	"https://raw.githubusercontent.com/hezhanleiok/xehn/pool/nodes.json",
-}
+var vpnGatePoolURLs = append([]string(nil), defaultRuntimeSourceResources().VPNGatePoolURLs...)
 
 // vpnGateRoute is one way to obtain the node list. Fetch returns nodes rather
 // than raw bytes because the sources no longer share a wire format: the API
