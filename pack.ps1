@@ -27,6 +27,13 @@ param(
     [string]$PsiphonExePath = "",
     [string]$PsiphonConfigPath = "",
     [string]$Version = "",
+    # 同一提交重建时可传入固定时间戳，避免每次产生全新的未签名哈希、
+    # 重新积累 Windows/Defender 信誉。格式 yyyyMMdd-HHmm。
+    [string]$BuildStamp = "",
+    # 可选 Authenticode 签名。未提供时仍可本地测试，但公开发布应配置证书。
+    [string]$SignPfxPath = "",
+    [string]$SignPfxPassword = "",
+    [string]$TimestampUrl = "http://timestamp.digicert.com",
     [switch]$SkipBuild
 )
 
@@ -36,8 +43,44 @@ $dist = Join-Path $here 'dist'
 $buildDir = Join-Path $dist 'build'
 $bin = Join-Path $buildDir 'xehn.exe'
 $root = Join-Path $dist 'XEHN'
-$stamp = Get-Date -Format 'yyyyMMddHHmmss'
-if (-not $Version) { $Version = "0.3.0-$stamp" }
+$stamp = if ($BuildStamp) { $BuildStamp.Trim() } else { Get-Date -Format 'yyyyMMdd-HHmm' }
+if ($stamp -notmatch '^\d{8}-\d{4}$') {
+    throw "BuildStamp must use yyyyMMdd-HHmm (for example 20261229-1800), got: $stamp"
+}
+if (-not $Version) { $Version = "v2.0.0-$stamp" }
+
+# 有发布证书时只解析一次路径；没有证书的本地测试包继续明确保持
+# NotSigned，不在脚本中伪造证书或把未验证签名当作可信。
+$signTool = ''
+$signPfx = ''
+if ($SignPfxPath) {
+    $signPfx = (Resolve-Path -LiteralPath $SignPfxPath -ErrorAction Stop).Path
+    $signtoolCmd = Get-Command signtool.exe -ErrorAction SilentlyContinue
+    $signTool = if ($signtoolCmd) { $signtoolCmd.Source } else { '' }
+    if (-not $signTool) {
+        $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+        if (Test-Path $kits) {
+            $found = Get-ChildItem -LiteralPath $kits -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } | Sort-Object FullName -Descending | Select-Object -First 1
+            if ($found) { $signTool = $found.FullName }
+        }
+    }
+    if (-not $signTool) { throw 'SignPfxPath given but signtool.exe was not found in Windows SDK' }
+}
+
+function Invoke-XehnAuthenticodeSign {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $signArgs = @('sign', '/fd', 'SHA256', '/f', $signPfx)
+    if ($SignPfxPassword) { $signArgs += @('/p', $SignPfxPassword) }
+    $signArgs += @('/tr', $TimestampUrl, '/td', 'SHA256', $Path)
+    & $signTool @signArgs
+    if ($LASTEXITCODE -ne 0) { throw "Authenticode signing failed: $Path" }
+    $sig = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($sig.Status -ne 'Valid') {
+        throw "Authenticode signature is not trusted/valid after signing: $Path $($sig.Status) $($sig.StatusMessage)"
+    }
+    Write-Host ("Authenticode: {0} ({1})" -f $sig.Status, $sig.SignerCertificate.Subject)
+}
 
 New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
 
@@ -55,43 +98,54 @@ if (-not $SkipBuild) {
 
     Push-Location $here
 
-    # Regenerate the logo artifacts from the approved borderless brand mark: the
-    # embedded PNG the in-app brand + window/taskbar icon render from, and the
-    # multi-size .ico rsrc bakes into the exe as the program icon. The mark lives
-    # in ui-mockups/ (extracted from the raw square art, white background and
-    # watermark removed); a missing source leaves the committed artifacts.
+    # 从定稿品牌图重生成程序内 PNG 与多尺寸 ico；源码包缺少该目录时沿用
+    # 已提交的 logo.ico。
     $logoSrc = Join-Path $here '..\ui-mockups\logo-mark.png'
     if (Test-Path $logoSrc) {
         go run ./tools/mklogo -src $logoSrc -png assets/logo.png -ico logo.ico
         if ($LASTEXITCODE -ne 0) { Pop-Location; throw "mklogo failed to build the logo artifacts" }
     }
 
-    # Embed the Win32 manifest (comctl32 v6 + PerMonitorV2 DPI) and the app icon
-    # (.ico -> the exe's program/taskbar-group icon). walk's native widgets
-    # require themed common controls or NewMainWindow fails with
-    # "TTM_ADDTOOL failed" at startup. rsrc is installed via
-    #   go install github.com/akavel/rsrc@latest
-    # rsrc is resolved from wherever go install put it (the per-user GOPATH),
-    # not from a workspace-local one. When it is absent the committed .syso is
-    # reused as-is, which keeps a clean checkout buildable without installing
-    # anything extra.
+    # 同时嵌入 Win32 manifest、图标与正式版本资源。未签名程序如果缺少
+    # ProductName/FileDescription/OriginalFilename，可能增加 Defender
+    # 新文件启发式模型的误判风险；这里使用固定版本工具生成合法资源。
     $goBin = (& go env GOPATH 2>$null | Select-Object -First 1)
-    $rsrc = if ($goBin) { Join-Path $goBin 'bin\rsrc.exe' } else { '' }
+    $goversioninfo = if ($goBin) { Join-Path $goBin 'bin\goversioninfo.exe' } else { '' }
     $syso = Join-Path $here 'rsrc_windows_amd64.syso'
-    $icoArgs = @()
-    if (Test-Path (Join-Path $here 'logo.ico')) { $icoArgs = @('-ico', (Join-Path $here 'logo.ico')) }
-    if (Test-Path $rsrc) {
-        & $rsrc -manifest (Join-Path $here 'app.manifest') @icoArgs -o $syso -arch amd64
-        if ($LASTEXITCODE -ne 0) { Pop-Location; throw "rsrc failed to embed manifest/icon" }
+    if (Test-Path $goversioninfo) {
+        $major, $minor, $patch = 2, 0, 0
+        if ($Version -match '^v?(\d+)\.(\d+)\.(\d+)') {
+            $major, $minor, $patch = [int]$Matches[1], [int]$Matches[2], [int]$Matches[3]
+        }
+        $numeric = "$major.$minor.$patch.0"
+        $displayVersion = $numeric
+        if ($Version -match '^v?\d+\.\d+\.\d+') {
+            $displayVersion = $Version.TrimStart('v')
+        }
+        $iconArgs = @()
+        $ico = Join-Path $here 'logo.ico'
+        if (Test-Path $ico) { $iconArgs = @('-icon', $ico) }
+        & $goversioninfo -64 -o $syso -manifest (Join-Path $here 'app.manifest') @iconArgs `
+            -ver-major $major -ver-minor $minor -ver-patch $patch -ver-build 0 `
+            -product-ver-major $major -product-ver-minor $minor -product-ver-patch $patch -product-ver-build 0 `
+            -file-version $displayVersion -product-version $displayVersion `
+            -original-name 'xehn.exe' -product-name 'XEHN' -company 'XEHN contributors' `
+            -description 'XEHN Windows client' `
+            -copyright 'Copyright (C) XEHN contributors. GPL-3.0 third-party components retain their own licences.' `
+            (Join-Path $here 'versioninfo.json')
+        if ($LASTEXITCODE -ne 0) { Pop-Location; throw "goversioninfo failed to embed manifest/icon/version resource" }
     } elseif (-not (Test-Path $syso)) {
-        Pop-Location; throw "rsrc_windows_amd64.syso missing AND rsrc.exe not installed — install via: go install github.com/akavel/rsrc@latest"
+        Pop-Location; throw "rsrc_windows_amd64.syso missing AND goversioninfo.exe not installed - run: go install github.com/josephspurrier/goversioninfo/cmd/goversioninfo@v1.7.0"
     }
 
-    # ONE program file. The windowsgui subsystem keeps a double-click free of a
-    # console window; CLI subcommands dispatch through the same exe and attach
-    # to the caller's terminal at startup, so the old console twin is gone.
-    go build -trimpath -ldflags "-s -w -H windowsgui -X main.version=$Version -X main.windowsGUIBuild=1 -X main.buildStamp=$stamp" -o $bin .
+    # 保留 Go 默认符号与调试信息，不再用 -s -w 把可执行文件压成无法审计的
+    # 无符号映像；稳定版本与 -trimpath 仍保证同一提交可复现。
+    go build -trimpath -ldflags "-H windowsgui -X main.version=$Version -X main.windowsGUIBuild=1 -X main.buildStamp=$stamp" -o $bin .
     if ($LASTEXITCODE -ne 0) { Pop-Location; throw "single windowsgui build failed" }
+
+    if ($SignPfxPath) {
+        Invoke-XehnAuthenticodeSign -Path $bin
+    }
 
     Pop-Location
     Write-Host "built xehn.exe ($Version)"
@@ -214,6 +268,11 @@ if (-not $PsiphonConfigPath) { $PsiphonConfigPath = Join-Path $here 'core\client
 if (Test-Path $PsiphonExePath) {
     Copy-Item $PsiphonExePath (Join-Path $root 'core\psiphon.exe') -Force
     Write-Host "bundled psiphon sidecar: $([math]::Round((Get-Item $PsiphonExePath).Length/1MB,1)) MB"
+    # GitHub 工作流分发的 core\psiphon.exe 由本项目从固定源码独立构建。
+    # 配置发布证书时同时签名 sidecar，避免主程序可信而 Psiphon 仍被策略拦截。
+    if ($SignPfxPath) {
+        Invoke-XehnAuthenticodeSign -Path (Join-Path $root 'core\psiphon.exe')
+    }
 } else {
     Write-Host "no psiphon.exe: core\psiphon.exe absent; connect --psiphon will fail until it is placed"
 }
