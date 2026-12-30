@@ -487,9 +487,7 @@ func TestOpenVPNSettingsNormalize(t *testing.T) {
 	}
 }
 
-// TestOpenVPNRender 把 TCP 与实验 UDP 两种渲染结果都交给真实 mihomo -t。
-// 这只证明当前核心接受 dialer-proxy + openvpn 的 YAML 结构，不代表已完成
-// 真实 UDP 握手；后者仍由节点“延迟测试”和现场回归验证。
+// TestOpenVPNRender feeds the rendered two-outbound config to a real mihomo.
 // Gated on WARP_TEST_MIHOMO like the other real-binary tests.
 func TestOpenVPNRender(t *testing.T) {
 	bin := os.Getenv("WARP_TEST_MIHOMO")
@@ -500,46 +498,37 @@ func TestOpenVPNRender(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, transport := range []string{"tcp", "udp"} {
-		t.Run(transport, func(t *testing.T) {
-			// 真实核心会自行解析 PEM；这里生成临时的自签证书对。tls-auth 省略，
-			// 因为它是 OpenVPN 静态密钥，不是 X.509 证书。
-			profile := "client\ndev tun\nproto " + transport + "\nremote 203.0.113.7 443\n" +
-				"cipher AES-128-CBC\nauth SHA1\n" +
-				"<ca>\n" + ca + "</ca>\n" +
-				"<cert>\n" + cert + "</cert>\n" +
-				"<key>\n" + key + "</key>\n"
+	// A real core parses the PEM itself, so this profile carries a genuinely
+	// self-signed pair (unlike the parser fixture above). tls-auth is omitted:
+	// its body is an OpenVPN static key, not a certificate.
+	profile := "client\ndev tun\nproto tcp\nremote 203.0.113.7 443\n" +
+		"cipher AES-128-CBC\nauth SHA1\n" +
+		"<ca>\n" + ca + "</ca>\n" +
+		"<cert>\n" + cert + "</cert>\n" +
+		"<key>\n" + key + "</key>\n"
 
-			p, err := parseOVPNProfile(profile)
-			if err != nil {
-				t.Fatal(err)
-			}
-			opts := defaultConnectOptions(protoWG, false, false)
-			opts.openvpnMode = true
-			opts.openvpnNode = &vpnGateNode{IP: "203.0.113.7", Port: p.Port, Proto: p.Proto, Profile: profile}
-			out, err := renderClientConfig(opts, cachedEndpoint{Endpoint: "162.159.192.1:2408"}, mustParseProto(protoWG))
-			if err != nil {
-				t.Fatalf("render: %v", err)
-			}
-			yaml := string(out)
-			for _, want := range []string{
-				"type: openvpn", "proto: " + transport, "dialer-proxy: \"WG WARP\"", "OPENVPN",
-				fmt.Sprintf("handshake-timeout: %d", openvpnHandshakeTimeout),
-			} {
-				if !strings.Contains(yaml, want) {
-					t.Fatalf("render missing %q:\n%s", want, yaml)
-				}
-			}
-			if transport == "udp" && !strings.Contains(yaml, "mtu: ") {
-				t.Fatalf("UDP 渲染应写明嵌套 MTU：\n%s", yaml)
-			}
-			if strings.Contains(yaml, "type: socks5") {
-				t.Fatalf("OpenVPN render must not contain the Psiphon sidecar:\n%s", yaml)
-			}
-			if err := core.TestConfig(bin, t.TempDir(), out); err != nil {
-				t.Fatalf("mihomo rejects the rendered config: %v\n%s", err, yaml)
-			}
-		})
+	p, err := parseOVPNProfile(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := defaultConnectOptions(protoWG, false, false)
+	opts.openvpnMode = true
+	opts.openvpnNode = &vpnGateNode{IP: "203.0.113.7", Port: p.Port, Proto: p.Proto, Profile: profile}
+	out, err := renderClientConfig(opts, cachedEndpoint{Endpoint: "162.159.192.1:2408"}, mustParseProto(protoWG))
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	yaml := string(out)
+	for _, want := range []string{"type: openvpn", "dialer-proxy:", "OPENVPN", "handshake-timeout: 20"} {
+		if !strings.Contains(yaml, want) {
+			t.Fatalf("render missing %q:\n%s", want, yaml)
+		}
+	}
+	if strings.Contains(yaml, "type: socks5") {
+		t.Fatalf("OpenVPN render must not contain the Psiphon sidecar:\n%s", yaml)
+	}
+	if err := core.TestConfig(bin, t.TempDir(), out); err != nil {
+		t.Fatalf("mihomo rejects the rendered config: %v\n%s", err, yaml)
 	}
 }
 

@@ -45,24 +45,20 @@ func TestIPv6GuardResolversAreInsideTheTUNPrefix(t *testing.T) {
 // fe80::5 afterwards. A source check is the only way to keep that command out:
 // the call itself cannot fail in a way a unit test can observe.
 func TestGuardReplacesIPv6ResolversInsteadOfClearing(t *testing.T) {
-	var all []byte
-	for _, name := range []string{"dnsguard_windows.go", "dnsguard_apply_windows.go"} {
-		src, err := os.ReadFile(name)
-		if err != nil {
-			t.Fatalf("read %s: %v", name, err)
-		}
-		all = append(all, src...)
+	src, err := os.ReadFile("dnsguard_windows.go")
+	if err != nil {
+		t.Fatalf("read source: %v", err)
 	}
 	// Comments quote the broken command on purpose, so only real code counts.
 	var code []string
-	for _, line := range strings.Split(string(all), "\n") {
+	for _, line := range strings.Split(string(src), "\n") {
 		if trimmed := strings.TrimSpace(line); strings.HasPrefix(trimmed, "//") {
 			continue
 		}
 		code = append(code, line)
 	}
 	body := strings.Join(code, "\n")
-	if !strings.Contains(body, "ops.setV6(a.Alias, a.V6Servers, dnsGuardResolversV6)") {
+	if !strings.Contains(body, "setAdapterDNSv6(a.Alias, a.V6Servers, dnsGuardResolversV6)") {
 		t.Error("the guard no longer replaces the adapter's IPv6 resolvers with the TUN address")
 	}
 	if strings.Contains(body, "clearAdapterDNSv6") {

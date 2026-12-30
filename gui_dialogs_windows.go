@@ -160,7 +160,7 @@ func (u *natUI) promptTextCheck(title, hint, value string, validate func(string)
 		if validate != nil {
 			if verr := validate(txt); verr != nil {
 				if errLabel != nil {
-					_ = errLabel.SetText("? " + verr.Error())
+					_ = errLabel.SetText("⚠ " + verr.Error())
 				}
 				le.SetFocus()
 				return
@@ -355,25 +355,25 @@ func (u *natUI) infoDialog(title, headline string, lines []string) {
 // showStartupNotice is the licence reminder every launch opens with: the
 // project is free and open source, and selling it is not allowed.
 func (u *natUI) showStartupNotice() {
-	shouldShow := u.m.set.StartupNoticeCount == 0
-
-	// 每次启动计数 +1，累计到 10 次时归 0（第 11 次启动重新满足 == 0）
-	u.m.set.StartupNoticeCount++
-	if u.m.set.StartupNoticeCount >= 10 {
-		u.m.set.StartupNoticeCount = 0
-	}
-	_ = saveSettings(u.m.set)
-
-	if !shouldShow {
-		return
-	}
-
 	u.infoDialog(tr("使用须知"), tr("本软件开源免费，仅供学习交流使用，禁止售卖！"), []string{
 		tr("本程序只在你自己的设备上配置一条加密隧道，"),
 		tr("不提供、不代理任何服务器资源，请遵守当地法律法规。"),
 		"",
 		tr("如果你是通过付费渠道拿到本软件的，说明你被骗了；"),
 		tr("请到项目主页免费下载：") + shortURL(repoURL),
+	})
+}
+
+// controlStoppedDialog explains a remote stop: what happened, which code this
+// install reports, and where to ask about it.
+func (u *natUI) controlStoppedDialog() {
+	msg := strings.TrimSpace(u.m.control.Message)
+	if msg == "" {
+		msg = defaultStopMessage
+	}
+	u.infoDialog(tr("客户端已停用"), msg, []string{
+		tr("控制码：") + u.m.set.ControlCode,
+		tr("如有疑问，请到项目主页反馈：") + shortURL(repoIssuesURL),
 	})
 }
 

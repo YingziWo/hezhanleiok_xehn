@@ -1,14 +1,15 @@
 // Command vpnpool publishes the current VPN Gate node list as nodes.json.
 //
-// What this is: one same-run snapshot merged from independent network egress
-// views. update-vpnpool 在同一 Ubuntu runner 先直连抓一份，再经临时 WARP
-// 代理抓第二份，按 IP+协议+端口去重后只发布最终 nodes.json。
+// What this is: one snapshot of the live list, taken from a network that can
+// actually reach the API, published as a single small JSON file on a CDN.
 //
-// What this is NOT: an accumulation across runs. VPN Gate returns a subset
-// that depends on the requester's source address; desktop XEHN already unions
-// its direct view with a second egress view. The update workflow reproduces
-// that design with a temporary WARP proxy. A relay absent from this run's
-// snapshots is not carried forward from yesterday.
+// What this is NOT: an accumulation. VPN Gate's list is live — volunteers join
+// and leave continuously, and the API returns the whole current list (measured
+// 2026-12-10: 99 relays across 10 countries, identical to the website table).
+// There is no pagination and no "more" endpoint, so no number of extra mirrors
+// makes one fetch return more, and carrying yesterday's relays forward would
+// only offer exits that may already be offline. Every run publishes exactly
+// what the API says at that moment.
 //
 // So why does this exist at all? Reachability. The client cannot always fetch
 // the API: on a network that blocks vpngate.net the direct attempt can only time
@@ -16,7 +17,7 @@
 // single node is known. A CDN file needs neither, so the list arrives in a few
 // hundred milliseconds — the same 99 relays, just without the tunnel.
 //
-// Deliberately NOT probed: whether a relay answers from a runner's network
+// Deliberately NOT probed: whether a relay answers from the runner's network
 // says nothing about whether it answers from the user's. Dropping relays on
 // that basis is how a pool loses the nodes a mainland client can actually use.
 // Liveness is the client's job (it has a real handshake and a 10-minute failure
@@ -35,7 +36,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -86,29 +86,18 @@ const (
 func main() {
 	out := flag.String("out", "nodes.json", "output path")
 	proxy := flag.String("proxy", "", "optional HTTP proxy for the API fetch, e.g. http://127.0.0.1:10808")
-	mergeDir := flag.String("merge-dir", "", "merge direct and alternate-egress snapshot JSON files")
 	flag.Parse()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
-	var (
-		fresh    []node
-		vantages int
-		err      error
-	)
-	if *mergeDir != "" {
-		// 直连与 WARP 在同一任务、同一轮抓取，在此按协议+地址+端口合并，
-		// 等价于桌面端把主出口与第二出口视角合并；绝不读取旧 pool 累积节点。
-		fresh, vantages, err = mergeSnapshotsDir(*mergeDir)
-	} else {
-		var client *http.Client
-		client, err = buildClient(*proxy)
-		if err == nil {
-			fresh, err = fetchAll(ctx, client)
-			vantages = 1
-		}
+	client, err := buildClient(*proxy)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "vpnpool: %v\n", err)
+		os.Exit(1)
 	}
+
+	fresh, err := fetchAll(ctx, client)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "vpnpool: %v\n", err)
 		os.Exit(1)
@@ -138,13 +127,8 @@ func main() {
 	for _, n := range fresh {
 		countries[n.CountryShort] = true
 	}
-	if vantages > 1 {
-		fmt.Printf("vpnpool: published %d relays across %d countries from %d vantage points (%d bytes)\n",
-			len(fresh), len(countries), vantages, len(raw))
-	} else {
-		fmt.Printf("vpnpool: published %d relays across %d countries (%d bytes)\n",
-			len(fresh), len(countries), len(raw))
-	}
+	fmt.Printf("vpnpool: published %d relays across %d countries (%d bytes)\n",
+		len(fresh), len(countries), len(raw))
 }
 
 // buildClient honours -proxy. Without it the fetch uses the process proxy
@@ -214,42 +198,6 @@ func fetchOne(ctx context.Context, client *http.Client, url string) ([]node, err
 		return nil, fmt.Errorf("empty list")
 	}
 	return nodes, nil
-}
-
-// mergeSnapshotsDir 读取直连与 WARP 的出口快照并合并。文件按字典序
-// 处理，保证同一组输入得到稳定输出；空快照不参与合并，但会明确记录。
-func mergeSnapshotsDir(dir string) ([]node, int, error) {
-	var lists [][]node
-	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if d.IsDir() || !strings.EqualFold(filepath.Ext(path), ".json") {
-			return nil
-		}
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		var snap poolSnapshot
-		if err := json.Unmarshal(raw, &snap); err != nil {
-			return fmt.Errorf("%s: invalid snapshot: %w", path, err)
-		}
-		if len(snap.Nodes) == 0 {
-			fmt.Fprintf(os.Stderr, "vpnpool: %s: empty snapshot skipped\n", path)
-			return nil
-		}
-		fmt.Fprintf(os.Stderr, "vpnpool: %s: %d nodes\n", path, len(snap.Nodes))
-		lists = append(lists, snap.Nodes)
-		return nil
-	})
-	if err != nil {
-		return nil, 0, err
-	}
-	if len(lists) == 0 {
-		return nil, 0, fmt.Errorf("merge dir %s contains no non-empty snapshots", dir)
-	}
-	return union(lists...), len(lists), nil
 }
 
 // parseCSV is the client's parser (vpngate.go: parseVPNGateCSV), kept in step

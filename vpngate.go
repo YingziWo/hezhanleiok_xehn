@@ -1405,10 +1405,11 @@ func vpnGateCandidates(ctx context.Context, nodes []vpnGateNode, region, pin str
 			stageMsg(fmt.Sprintf("固定节点 %s 在 %s 内失败过，仍按你的固定选择优先尝试", pinNode.id(), vpnGateFailTTL))
 		}
 	}
-	// UDP 实验中继即使允许进入列表也排在 TCP 后面：上游源码已有 UDP 路径，
-	// 但本客户端还没有在本版本/本网络完成稳定握手验收，不能让实验候选先消耗
-	// 完整握手预算。默认关闭实验时，上层 filterVPNGateRelaysByTransport 会
-	// 直接移除 UDP，不进入这段排序。
+	// A relay whose profile asks for UDP transport cannot be dialled by this
+	// core at all (see openvpnTransportSupported), so it must never take a slot
+	// ahead of a TCP relay: each attempt on one costs a full 32s handshake
+	// window and always fails. Demoted, not dropped — a future core that can
+	// carry UDP should still find them at the end of the list.
 	pinID := ""
 	if pinNode != nil {
 		pinID = pinNode.id()
@@ -1420,30 +1421,14 @@ func vpnGateCandidates(ctx context.Context, nodes []vpnGateNode, region, pin str
 	return ordered
 }
 
-// filterVPNGateRelaysByTransport 在默认模式下彻底移除 UDP 中继；只有用户
-// 显式打开 UDP 实验开关才保留它们。此函数不接收 pin 例外，避免旧设置里的
-// UDP 固定节点绕过默认安全边界；关闭过滤器时界面会同时清除 UDP pin。
-func filterVPNGateRelaysByTransport(nodes []vpnGateNode, allowUDP bool) []vpnGateNode {
-	if allowUDP {
-		return nodes
-	}
-	out := make([]vpnGateNode, 0, len(nodes))
-	for _, n := range nodes {
-		if openvpnTransportExperimental(n.transport()) {
-			continue
-		}
-		out = append(out, n)
-	}
-	return out
-}
-
-// demoteUDPRelays 把 UDP 实验中继移到所有 TCP 中继之后，各组内保持原顺序。
-// 用户固定 UDP 节点时保留其位置，因为实验开关已明确开启；自动模式仍优先用
-// TCP，避免每个 UDP 候选都消耗完整握手窗口。
+// demoteUDPRelays moves relays with a UDP OpenVPN profile behind every TCP one,
+// preserving the order inside each group. A node whose id matches pin keeps its
+// position: it is an explicit user choice, and the connect reports it directly
+// instead of quietly connecting somewhere else.
 func demoteUDPRelays(nodes []vpnGateNode, pin string) []vpnGateNode {
 	var tcp, udp []vpnGateNode
 	for _, n := range nodes {
-		if !openvpnTransportExperimental(n.transport()) || (pin != "" && n.id() == pin) {
+		if openvpnTransportSupported(ovpnProtoOf(n)) || (pin != "" && n.id() == pin) {
 			tcp = append(tcp, n)
 		} else {
 			udp = append(udp, n)
@@ -1862,8 +1847,10 @@ func measureVPNGateLatency(ctx context.Context, nodes []vpnGateNode) {
 // are the first to die, so among equally unmeasured relays the standard ports
 // deserve the front of the list.
 //
-// UDP 实验中继在没有真实测速前排在最后：mihomo 源码已有 UDP 路径，但本客户端
-// 尚未用当前核心和当前网络完成稳定握手验证，不能让未验证候选抢到 TCP 前面。
+// UDP is deliberately last rather than first: this core's openvpn outbound can
+// only dial TCP (openvpnTransportSupported), so a UDP relay cannot connect at
+// all. It stays in the list — a future core may carry it — but it must never
+// outrank something that can actually be dialled.
 func vpnGatePortTier(n vpnGateNode) int {
 	if n.transport() != "tcp" {
 		switch n.Port {

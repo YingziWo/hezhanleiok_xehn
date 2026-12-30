@@ -228,33 +228,9 @@ func (u *natUI) paintSetConnection(c *walk.Canvas, x, y, w float64) {
 		}
 		u.txt(c, x+16, cy+246, w-32, 16, lanAuthHint(s), u.f.f8, hintCol)
 		u.familyRow(c, x, cy+276, w)
-		u.dnsGuardStatusRow(c, x, cy+310, w)
 		return
 	}
 	u.familyRow(c, x, cy+158, w)
-	u.dnsGuardStatusRow(c, x, cy+198, w)
-}
-
-// dnsGuardStatusRow 暴露宿主 DNS 守护的当前可观察状态。正常 TUN 会话显示
-// “已生效”；守护失败显示“未生效”；异常退出或 RA 重注入留下守护地址时，
-// 即使快照文件仍在也明确显示“有残留”。系统代理模式不触碰 DNS，显示未启用。
-func (u *natUI) dnsGuardStatusRow(c *walk.Canvas, x, y, w float64) {
-	label, col := tr("DNS守护未启用（系统代理模式）"), th.faint
-	state := classifyDNSGuardUI(dnsGuardSnapshotExists(), u.m.connected,
-		u.m.set.CaptureMode == captureTun, u.m.status.CaptureWarn)
-	switch state {
-	case dnsGuardUIActive:
-		label, col = tr("DNS守护已生效"), th.ok
-	case dnsGuardUIFailed:
-		label, col = tr("DNS守护未生效"), th.warn
-	case dnsGuardUIResidual:
-		label, col = tr("DNS守护有残留"), th.bad
-	case dnsGuardUIPending:
-		label, col = tr("DNS守护待连接后检查"), th.faint
-	case dnsGuardUIUnneeded:
-		label, col = tr("DNS守护无需额外接管"), th.dim
-	}
-	u.txt(c, x+16, y, w-32, 18, label, u.f.f8, col)
 }
 
 // captureRow is the capture-mode dropdown: system proxy or TUN device.
@@ -564,14 +540,12 @@ func (u *natUI) paintSetExit(c *walk.Canvas, x, y, w float64) {
 	s := u.m.set
 
 	v6OK := u.exitV6OK()
-	psiReason := u.exitBlockReason("psiphon")
-	psiOK := u.exitOK() && v6OK && psiReason == ""
+	psiOK := u.exitOK() && v6OK
 	psiSub := tr("先连基础协议，再叠加 Psiphon 出口")
-	if psiReason != "" {
-		psiSub = psiReason
+	if r := u.exitBlockReason("psiphon"); r != "" {
+		psiSub = r
 	}
-	// 预检失败时禁止开启，但已勾选的旧设置必须保留关闭入口。
-	u.rowToggle(c, x, cy, w, "psiphon", tr("Psiphon 出口"), psiSub, u.m.psiphon, psiOK || u.m.psiphon)
+	u.rowToggle(c, x, cy, w, "psiphon", tr("Psiphon 出口"), psiSub, u.m.psiphon, psiOK)
 	u.txt(c, x+16, cy+56, 120, 20, tr("出口地区"), u.f.f10, th.text)
 	ax, ay, aw, ah := u.regionAnchor()
 	u.paintRegionDropdownSmall(c, ax, ay, aw, ah, psiOK && u.m.psiphon)
@@ -655,11 +629,12 @@ const (
 
 // aboutLayout returns the top of each card, of the link card and of the footer,
 // in design units, for the body's own top edge.
-func aboutLayout(bodyY float64) (card1, card2, card3, links, footer float64) {
+func aboutLayout(bodyY float64) (card1, card2, card3, card4, links, footer float64) {
 	card1 = bodyY
 	card2 = card1 + aboutCardH + aboutGap
 	card3 = card2 + aboutCardH + aboutGap
-	links = card3 + aboutCardH + aboutGap
+	card4 = card3 + aboutCardH + aboutGap
+	links = card4 + aboutCardH + aboutGap
 	footer = links + aboutLinkH + aboutFootG
 	return
 }
@@ -732,7 +707,7 @@ func (u *natUI) aboutStrip(c *walk.Canvas, x, y, w float64, title string, fields
 }
 
 func (u *natUI) paintAbout(c *walk.Canvas, x, y, w float64) {
-	card1, card2, card3, links, footer := aboutLayout(y)
+	card1, card2, card3, card4, links, footer := aboutLayout(y)
 
 	u.aboutStrip(c, x, card1, w, tr("本程序"), [][2]string{
 		{tr("名称"), productName},
@@ -767,6 +742,22 @@ func (u *natUI) paintAbout(c *walk.Canvas, x, y, w float64) {
 		aboutAct{updID, updLabel, true, !u.m.updBusy},
 	)
 
+	stText, stColor := u.controlStatus()
+	u.aboutStrip(c, x, card4, w, tr("远程控制"), [][2]string{
+		{tr("控制码"), orEmpty(u.m.set.ControlCode, tr("未知"))},
+		{tr("最近检查"), controlCheckedText(u.m.control)},
+	},
+		aboutAct{"about:copycode", tr("复制控制码"), false, true},
+		aboutAct{"about:checkcontrol", tr("立即检查"), true, !u.m.controlBusy},
+	)
+	// The verdict has its own colour (green / amber / red), so it is painted by
+	// hand into the second field row's left cell instead of going through the
+	// neutral strip text.
+	colW := (w - 32 - aboutFieldGap) / 2
+	stY := card4 + 34 + aboutKVStep
+	u.txt(c, x+16, stY, aboutFieldCol, 20, tr("状态"), u.f.f9, th.dim)
+	u.txt(c, x+16+aboutFieldCol, stY, colW-aboutFieldCol, 20, stText, u.f.f9, stColor)
+
 	// The link card: one address per row, full width, the whole row clickable.
 	u.cardPlain(c, x, links, w, aboutLinkH)
 	u.txt(c, x+16, links+8, 200, 22, tr("项目链接"), u.f.f11b, th.text)
@@ -792,4 +783,30 @@ func (u *natUI) paintAbout(c *walk.Canvas, x, y, w float64) {
 	u.txt(c, x+2, yf+20, w-4, 18,
 		tr("本程序只在你自己的设备上配置一条加密隧道，不提供、不代理任何服务器资源；程序按「现状」提供，不对可用性、速度或适用性作任何承诺。"),
 		u.f.f8, th.dim)
+}
+
+// controlStatus is the About card's verdict line: stopped outranks everything,
+// then "checked and fine", then "never reached the list".
+func (u *natUI) controlStatus() (string, walk.Color) {
+	switch {
+	case u.m.control.Stopped:
+		return tr("已停用"), th.warn
+	case u.m.control.Reached:
+		return tr("正常"), th.ok
+	default:
+		return tr("未检查"), th.dim
+	}
+}
+
+// controlCheckedText renders the last check as a compact timestamp, and says so
+// when that check never got an answer.
+func controlCheckedText(st controlState) string {
+	if st.CheckedAt.IsZero() {
+		return tr("尚未检查")
+	}
+	s := st.CheckedAt.Format("01-02 15:04")
+	if !st.Reached {
+		s += " · " + tr("未连上")
+	}
+	return s
 }

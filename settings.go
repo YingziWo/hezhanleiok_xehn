@@ -2,12 +2,9 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
-	"log"
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/xhwarp/warp-client/internal/core"
 )
@@ -72,9 +69,6 @@ const (
 // here, so the file is also the single place to look when asking "what is this
 // install configured to do".
 type clientSettings struct {
-	// SchemaVersion 标记持久化结构版本；旧文件没有该字段时按 0 读取并在内存
-	// 迁移，saveSettings 始终写当前版本。
-	SchemaVersion int `json:"schema_version,omitempty"`
 	// Appearance. Applied live — switching theme or language repaints the
 	// window, it does not restart it.
 	Theme string `json:"theme"`
@@ -100,10 +94,6 @@ type clientSettings struct {
 	// OpenVPNNode pins one relay inside that country (country-ip-port, the same
 	// id the picker shows). Empty means "auto": the connect picks by latency.
 	OpenVPNNode string `json:"openvpn_node"`
-	// OpenVPNExperimentalUDP 允许选择器显示并尝试 UDP 中继。当前 mihomo 源码
-	// 接受该路径，但实网 UDP-over-dialer-proxy 稳定性仍需逐版本验证，所以默认
-	// 关闭；打开后也只把 UDP 放在 TCP 之后，用户固定节点时才优先。
-	OpenVPNExperimentalUDP bool `json:"openvpn_experimental_udp"`
 	// Pin is the endpoint the user picked as the default node; empty means the
 	// fastest cached endpoint wins.
 	Pin string `json:"pin"`
@@ -183,13 +173,16 @@ type clientSettings struct {
 	AutoConnect bool `json:"auto_connect"`
 	AutoStart   bool `json:"auto_start"`
 
-	// ControlCode 仅用于读取旧版 settings.json 的兼容字段。远程停用功能已经
-	// 移除，normalize 会清空它，后续保存不再写回。
-	ControlCode string `json:"control_code,omitempty"`
+	// ControlCode is this install's remote-control identity: derived from the
+	// machine on Windows, shown on the About page, and checked against the
+	// published stop list so a build can be switched off without shipping a
+	// new release. It is persisted only so the About page can show it before
+	// the first check and so a non-Windows build has something stable.
+	ControlCode string `json:"control_code"`
 
 	// Starred holds endpoints marked as favourites; the node list shows them
 	// first and they survive a rescan.
-	// Starred []string `json:"starred"`
+	Starred []string `json:"starred"`
 
 	// Pre-capture-mode fields: read once to migrate an old settings.json, then
 	// cleared by normalize so they are never written again. Pointers keep
@@ -197,35 +190,24 @@ type clientSettings struct {
 	Tun         *bool `json:"tun,omitempty"`
 	SystemProxy *bool `json:"system_proxy,omitempty"`
 	IPv6        *bool `json:"ipv6,omitempty"`
-
-	// Starred holds endpoints marked as favourites; the node list shows them
-	// first and they survive a rescan.
-	Starred []string `json:"starred"`
-
-	// StartupNoticeCount 记录启动提示框的触发计数器（0~9，满10归零）
-	StartupNoticeCount int `json:"startup_notice_count"`
 }
 
-const (
-	settingsName          = "settings.json"
-	settingsSchemaVersion = 2
-)
+const settingsName = "settings.json"
 
 func defaultSettings() clientSettings {
 	return clientSettings{
-		SchemaVersion: settingsSchemaVersion,
-		Theme:         themeLight,
-		Lang:          langZH,
-		Proto:         protoAWG,
-		OuterProto:    protoWG,
-		InnerProto:    protoWG,
-		AutoRepair:    true,
-		MixedPort:     core.DefaultMixedPort,
-		APIPort:       core.DefaultAPIPort,
-		CaptureMode:   captureProxy,
-		IPFamily:      famV4,
-		TimeoutSec:    2,
-		DNSLeak:       true,
+		Theme:        themeLight,
+		Lang:         langZH,
+		Proto:        protoAWG,
+		OuterProto:   protoWG,
+		InnerProto:   protoWG,
+		AutoRepair:   true,
+		MixedPort:    core.DefaultMixedPort,
+		APIPort:      core.DefaultAPIPort,
+		CaptureMode:  captureProxy,
+		IPFamily:     famV4,
+		TimeoutSec:   2,
+		DNSLeak:      true,
 		// Global by default. The shipped rule set is the one that sends every
 		// domain through the exit; 自定义 was the default before and it silently
 		// ran on whatever the rule editor happened to contain, which on a fresh
@@ -244,80 +226,57 @@ func settingsPath() (string, error) {
 	return filepath.Join(d, settingsName), nil
 }
 
-// loadSettings 返回持久化偏好。缺失文件是全新安装；损坏文件不再静默丢掉，
-// 会先保留带时间戳的原始备份并记录日志，再回退默认值。旧结构在内存中迁移，
-// 日志写明源版本、目标版本和具体迁移项。
+// loadSettings returns the persisted preferences. A missing file is normal (a
+// fresh install), and a corrupt one is never fatal: either way the caller gets
+// defaults and the next save rewrites the file.
 func loadSettings() clientSettings {
 	s := defaultSettings()
-	// Unmarshal 到零版本对象，确保旧文件缺少 schema_version 时不会被默认值
-	// 掩盖，从而能准确判断是否需要迁移和记录日志。
-	s.SchemaVersion = 0
 	p, err := settingsPath()
 	if err != nil {
-		return defaultSettings()
+		return s
 	}
 	raw, err := os.ReadFile(p)
 	if err != nil {
-		return defaultSettings()
+		return s
 	}
 	if err := json.Unmarshal(raw, &s); err != nil {
-		backup := backupCorruptSettings(p, raw)
-		if backup != "" {
-			log.Printf("settings: %s 损坏，已备份到 %s，本次使用出厂默认值：%v", settingsName, filepath.Base(backup), err)
-		} else {
-			log.Printf("settings: %s 损坏且备份失败，本次使用出厂默认值：%v", settingsName, err)
-		}
 		return defaultSettings()
 	}
-	fromVersion := s.SchemaVersion
-	notes := migrateLegacySettings(raw, &s)
-	s.normalize()
-	if fromVersion != settingsSchemaVersion || len(notes) > 0 {
-		if fromVersion < settingsSchemaVersion {
-			notes = append([]string{fmt.Sprintf("schema %d -> %d", fromVersion, settingsSchemaVersion)}, notes...)
-		}
-		if len(notes) == 0 {
-			notes = append(notes, "规范化字段")
-		}
-		log.Printf("settings: 已迁移 %s：%s", settingsName, strings.Join(notes, "；"))
-	}
-	return s
-}
-
-// migrateLegacySettings 只负责把旧键转换成当前模型，兼容逻辑集中在 load
-// 路径；返回值用于迁移日志，不记录任何账号或凭据内容。
-func migrateLegacySettings(raw []byte, s *clientSettings) []string {
-	var notes []string
-	// 旧文件分别保存 tun/ipv6；只有新键确实缺失时才按旧开关迁移，避免覆盖
-	// 用户在新版本中显式选择的值。
+	// A file written before capture modes and IP families existed carries the
+	// old independent switches instead. Migrate only when the new key is truly
+	// absent: after this release writes the file, an explicit value wins even
+	// when it matches the default.
 	var keys map[string]json.RawMessage
 	if json.Unmarshal(raw, &keys) == nil {
 		if _, ok := keys["capture_mode"]; !ok && s.Tun != nil && *s.Tun {
 			s.CaptureMode = captureTun
-			notes = append(notes, "旧 tun 开关 -> capture_mode=tun")
 		}
 		if _, ok := keys["ip_family"]; !ok && s.IPv6 != nil && *s.IPv6 {
 			s.IPFamily = famV6
-			notes = append(notes, "旧 ipv6 开关 -> ip_family=v6")
 		}
 	}
+	// The old rule mode plus the geo switch is today's bypass preset; plain
+	// rule mode becomes custom (normalize handles that mapping).
 	var legacy struct {
 		GeoSplit bool `json:"geo_split"`
 	}
 	if json.Unmarshal(raw, &legacy) == nil && legacy.GeoSplit && s.ProxyMode == legacyModeRule {
 		s.ProxyMode = modeBypass
-		notes = append(notes, "旧 rule+geo_split -> bypass")
 	}
+	// Subscriptions used to be a URL-only list with no names or groups. Migrate
+	// each remembered URL into a managed SubSource once; normalize then clears
+	// the legacy list so it is never written again.
 	if len(s.SubSources) == 0 && len(s.Subscriptions) > 0 {
-		migrated := 0
 		for _, u := range s.Subscriptions {
 			if u = strings.TrimSpace(u); u != "" {
 				s.SubSources = append(s.SubSources, SubSource{
 					ID: newSubID(), Name: subNameFromURL(u), URL: u, Kind: "url",
 				})
-				migrated++
 			}
 		}
+		// Legacy nodes carry no source link. With exactly one migrated source
+		// they almost certainly all came from it, so adopt them; with several
+		// there is no honest way to tell, so they stay ungrouped under "全部".
 		if len(s.SubSources) == 1 {
 			id := s.SubSources[0].ID
 			for i := range s.CustomProxies {
@@ -326,11 +285,9 @@ func migrateLegacySettings(raw []byte, s *clientSettings) []string {
 				}
 			}
 		}
-		if migrated > 0 {
-			notes = append(notes, fmt.Sprintf("旧 subscriptions 列表迁移 %d 项 -> sub_sources", migrated))
-		}
 	}
-	return notes
+	s.normalize()
+	return s
 }
 
 func saveSettings(s clientSettings) error {
@@ -339,55 +296,11 @@ func saveSettings(s clientSettings) error {
 		return err
 	}
 	s.normalize()
-	if s.SchemaVersion < settingsSchemaVersion {
-		s.SchemaVersion = settingsSchemaVersion
-	}
 	raw, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
 	}
-	return writeSettingsAtomic(p, raw)
-}
-
-func backupCorruptSettings(path string, raw []byte) string {
-	stamp := time.Now().Format("20060102-150405.000")
-	dst := strings.TrimSuffix(path, filepath.Ext(path)) + ".corrupt-" + stamp + ".bak"
-	if err := os.WriteFile(dst, raw, 0o600); err != nil {
-		return ""
-	}
-	return dst
-}
-
-// writeSettingsAtomic 写临时文件、Sync 落盘、关闭后再原子替换，避免断电或
-// 进程被杀时把 settings.json 截成半个 JSON；失败时清掉临时文件保留旧配置。
-func writeSettingsAtomic(path string, raw []byte) error {
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
-	if err != nil {
-		return fmt.Errorf("open %s: %w", tmp, err)
-	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmp)
-		}
-	}()
-	if _, err := f.Write(raw); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("write %s: %w", tmp, err)
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("sync %s: %w", tmp, err)
-	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("close %s: %w", tmp, err)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return fmt.Errorf("replace %s: %w", path, err)
-	}
-	cleanup = false
-	return nil
+	return os.WriteFile(p, raw, 0o600)
 }
 
 // normalize clamps everything that reaches the renderer. A hand-edited file
@@ -461,13 +374,6 @@ func (s *clientSettings) normalize() {
 	}
 	if s.InnerProto == "" {
 		s.InnerProto = protoWG
-	}
-	// WARP 链式协议已由外层承载内层，不允许再残留第三层出口意图。
-	// 这同时清洗旧版本可能写入的“GOOL + OpenVPN/Psiphon”不一致设置；
-	// 订阅模式的前置节点不是 WARP proto，继续允许叠加出口。
-	if s.ConnMode != "subscription" && protoChained(s.Proto) {
-		s.Psiphon = false
-		s.OpenVPN = false
 	}
 	if s.CaptureMode == "" {
 		if s.Tun != nil && *s.Tun {
@@ -570,9 +476,11 @@ func (s *clientSettings) normalize() {
 		s.OpenVPNRegion = ""
 	}
 	s.OpenVPNNode = strings.TrimSpace(s.OpenVPNNode)
-	// 旧版远程控制字段只作为迁移输入读取，立即清空，确保下一代 settings 不
-	// 再携带看似仍有远程停用能力的身份信息。
-	s.ControlCode = ""
+	// The control code is compared against a hand-written list, so it is kept
+	// in one spelling: upper case, four-character groups, nothing else.
+	if s.ControlCode != "" {
+		s.ControlCode = normalizeControlCode(s.ControlCode)
+	}
 	out := s.Starred[:0]
 	for _, e := range s.Starred {
 		if e = strings.TrimSpace(e); e != "" {
@@ -580,14 +488,6 @@ func (s *clientSettings) normalize() {
 		}
 	}
 	s.Starred = out
-
-	if s.StartupNoticeCount < 0 || s.StartupNoticeCount >= 10 {
-		s.StartupNoticeCount = 0
-	}
-	if s.SchemaVersion < settingsSchemaVersion {
-		s.SchemaVersion = settingsSchemaVersion
-	}
-
 }
 
 // domainDirectList / domainProxyList are the two domain suffix lists.
@@ -728,7 +628,6 @@ func (s clientSettings) apply(o *options) {
 	o.psiphonRegion = s.PsiphonRegion
 	o.openvpnRegion = s.OpenVPNRegion
 	o.openvpnNodePin = s.OpenVPNNode
-	o.openvpnAllowUDP = s.OpenVPNExperimentalUDP
 	// Mode B: imported Clash proxies become the base outbound. Leaving these
 	// empty in mode A is exactly the previous behaviour.
 	o.connMode = s.ConnMode

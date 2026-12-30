@@ -175,16 +175,14 @@ var commands = []command{
 	},
 	{
 		name:  "list",
-		brief: "show cached scan results", intro: []string{
-			"Lists the cached endpoints for one protocol combination.",
-			"Use -p to pick the protocol; for wwarp also pass -outer-proto and -inner-proto.",
+		brief: "show cached scan results",		intro: []string{
+			"Lists every cached endpoint from the last scan of this protocol,",
+			"newest scan first. Use -p to pick the protocol.",
 		},
 		groups: []flagGroup{protoGroup},
 		setup: func(fs *flag.FlagSet, o *options) {
 			fs.StringVar(&o.proto, "p", protoAWG, "")
 			fs.StringVar(&o.proto, "proto", protoAWG, "")
-			fs.StringVar(&o.outerProto, "outer-proto", protoWG, "")
-			fs.StringVar(&o.innerProto, "inner-proto", protoWG, "")
 		},
 		run: runListCmd,
 	},

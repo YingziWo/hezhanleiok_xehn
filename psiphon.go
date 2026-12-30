@@ -71,10 +71,9 @@ const (
 	psiphonStopping
 )
 
-// resolvePsiphonExe 复用 mihomo 所在的 core 目录，不再另建二进制目录。
-// 查找顺序：显式 --psiphon-exe > PSIPHON_EXE 环境变量 > 项目隔离构建的
-// psiphon-xehn.exe > 上游原装 psiphon.exe。独立文件名让便携测试可在不覆盖
-// 正式 sidecar 的前提下直接验证新构建；正式 ZIP 仍统一以 psiphon.exe 交付。
+// resolvePsiphonExe locates the Psiphon executable without inventing a second
+// binary directory: it reuses the same core dir mihomo lives in. Resolution
+// order: explicit --psiphon-exe > PSIPHON_EXE env > <coreDir>/psiphon.exe.
 func resolvePsiphonExe(opts options, cDir string) (string, error) {
 	if opts.psiphonExe != "" {
 		if isExecutableFile(opts.psiphonExe) {
@@ -88,13 +87,11 @@ func resolvePsiphonExe(opts options, cDir string) (string, error) {
 		}
 		return "", fmt.Errorf("psiphon: PSIPHON_EXE %s is not an executable", e)
 	}
-	for _, name := range []string{"psiphon-xehn.exe", "psiphon.exe"} {
-		cand := filepath.Join(cDir, name)
-		if isExecutableFile(cand) {
-			return cand, nil
-		}
+	cand := filepath.Join(cDir, "psiphon.exe")
+	if isExecutableFile(cand) {
+		return cand, nil
 	}
-	return "", fmt.Errorf("psiphon executable not found: place psiphon.exe or psiphon-xehn.exe in %s, set --psiphon-exe, or set PSIPHON_EXE", cDir)
+	return "", fmt.Errorf("psiphon executable not found: place psiphon.exe in %s, set --psiphon-exe, or set PSIPHON_EXE", cDir)
 }
 
 func isExecutableFile(p string) bool {
