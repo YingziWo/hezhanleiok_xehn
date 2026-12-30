@@ -46,13 +46,10 @@ import (
 // gateway is never a DoH candidate, so that loop cannot start.
 var tunGatewayIPv4 = "198.18.0.2"
 
-// Both ends of the TUN's /30 are listed. Windows 10+ queries a resolver list in
-// parallel, so a dead entry costs nothing and the pair covers both possible
-// behaviours of the userspace stack: .2 is "on-link but not local" (always
-// forwarded into the wintun device), .1 is the interface's own address (some
-// builds of the stack answer it, some let the kernel loop it back). Whichever
-// one mihomo actually picks up, the query is answered through the tunnel.
-var dnsGuardResolvers = []string{tunGatewayIPv4, "198.18.0.1"}
+// 原生守护只配置确定会被转发进 WinTUN 的对端地址 .2。旧实现同时写 .2 与
+// 接口自身的 .1，虽然多数 Windows 会并行查询，但 .1 可能被内核回环，既不能
+// 保证应答又会让每个查询多占一条等待路径。资源最小化后只保留必要的 .2。
+var dnsGuardResolvers = []string{tunGatewayIPv4}
 
 // tunGatewayIPv6 is the peer of the TUN's IPv6 /126, chosen the same way and
 // for the same reason as tunGatewayIPv4: the interface owns fdfe:dcba:9876::1,
@@ -108,6 +105,7 @@ func DNSGuardResolversV6() []string { return dnsGuardResolversV6 }
 // session, plus enough to put it back.
 type DNSGuardAdapter struct {
 	Alias     string   `json:"alias"`
+	GUID      string   `json:"guid,omitempty"`
 	Static    bool     `json:"static"` // configured by hand rather than by DHCP
 	Servers   []string `json:"servers"`
 	V6Guarded bool     `json:"v6_guarded,omitempty"`
@@ -118,31 +116,31 @@ type DNSGuardAdapter struct {
 // DNSGuardSnapshot is the repair record written before the first adapter is
 // touched.
 type DNSGuardSnapshot struct {
+	Version  int               `json:"version,omitempty"`
 	Adapters []DNSGuardAdapter `json:"adapters"`
 }
 
-// GuardSystemDNS snapshots the physical adapters' resolvers, writes the record,
-// then points every one of them at dnsGuardResolvers (and clears or guards
-// IPv6 resolvers so RA/RDNSS or native IPv6 DNS cannot bypass the tunnel).
+// GuardSystemDNS 只快照“物理/移动上行且持有默认路由”的适配器，不再遍历并
+// 修改所有 Up 接口。写入阶段由 applyDNSGuardSnapshot 提供原子快照与失败回滚。
 func GuardSystemDNS(tunName, statePath string) error {
 	adapters, err := listUpAdapters()
 	if err != nil {
 		return fmt.Errorf("enumerate adapters: %w", err)
 	}
-	snap := DNSGuardSnapshot{}
-	for _, a := range adapters {
-		if a.Alias == tunName || strings.HasPrefix(a.Alias, "XEHN-") {
-			continue // our own tunnel is not a resolver to guard
-		}
+	defaultRoutes, err := defaultRouteBitsByInterface()
+	if err != nil {
+		return fmt.Errorf("read default routes: %w", err)
+	}
+	selected := selectDNSGuardAdapters(adapters, defaultRoutes, tunName)
+	snap := DNSGuardSnapshot{Version: 2}
+	for _, a := range selected {
 		servers, static := readAdapterDNS(a.GUID)
 		v6Servers, v6Static := readAdapterDNSv6State(a.GUID, a.V6Servers)
 		if len(servers) == 0 && len(v6Servers) == 0 {
-			// No resolver to replace: DHCP/RA handed this adapter none, so there
-			// is nothing here that could answer behind the tunnel's back.
 			continue
 		}
 		snap.Adapters = append(snap.Adapters, DNSGuardAdapter{
-			Alias:     a.Alias,
+			Alias: a.Alias, GUID: a.GUID,
 			Static:    static,
 			Servers:   servers,
 			V6Guarded: len(v6Servers) > 0,
@@ -153,35 +151,7 @@ func GuardSystemDNS(tunName, statePath string) error {
 	if len(snap.Adapters) == 0 {
 		return nil
 	}
-	// The record goes down first: a crash between here and the last netsh call
-	// still leaves the next start able to undo the change.
-	data, err := json.MarshalIndent(snap, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(statePath, data, 0o600); err != nil {
-		return fmt.Errorf("write %s: %w", statePath, err)
-	}
-
-	var firstErr error
-	recordErr := func(alias string, err error) {
-		if err != nil && firstErr == nil {
-			firstErr = fmt.Errorf("%s: %w", alias, err)
-		}
-	}
-	for _, a := range snap.Adapters {
-		if len(a.Servers) > 0 {
-			recordErr(a.Alias, setAdapterDNS(a.Alias, a.Servers, dnsGuardResolvers))
-		}
-		if a.V6Guarded {
-			// Always replace, never clear. `address=none` is a no-op on this
-			// platform (see dnsGuardResolversV6), and an adapter left holding
-			// the router's link-local resolver is the leak.
-			recordErr(a.Alias+" (IPv6)", setAdapterDNSv6(a.Alias, a.V6Servers, dnsGuardResolversV6))
-		}
-	}
-	flushDNS()
-	return firstErr
+	return applyDNSGuardSnapshot(snap, statePath, realDNSGuardOps())
 }
 
 // RestoreSystemDNS puts every recorded adapter back and removes the record. A
@@ -235,9 +205,12 @@ func RestoreSystemDNS(statePath string) error {
 }
 
 type adapterRef struct {
-	Alias     string
-	GUID      string
-	V6Servers []string
+	Alias       string
+	Description string
+	GUID        string
+	IfIndex     uint32
+	IfType      uint32
+	V6Servers   []string
 }
 
 // listUpAdapters returns the connected, non-loopback interfaces by friendly name.
@@ -288,7 +261,8 @@ func listUpAdapters() ([]adapterRef, error) {
 				v6 = append(v6, s)
 			}
 		}
-		out = append(out, adapterRef{Alias: alias, GUID: windows.BytePtrToString(p.AdapterName), V6Servers: v6})
+		desc := windows.UTF16PtrToString(p.Description)
+		out = append(out, adapterRef{Alias: alias, Description: desc, GUID: windows.BytePtrToString(p.AdapterName), IfIndex: p.IfIndex, IfType: p.IfType, V6Servers: v6})
 	}
 	return out, nil
 }

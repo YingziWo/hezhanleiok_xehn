@@ -266,6 +266,17 @@ const (
 	mihomoChainSuffix = "-in-WARP"
 )
 
+// mihomoChainedInnerName 返回链式内层出站的唯一名称。代理组和 proxies
+// 列表必须共用该函数：MASQUE 套 MASQUE 的后缀是 -in-MASQUE，若组里仍引用
+// -in-WARP 会指向不存在的代理，真实 mihomo -t 会直接拒绝配置。
+func mihomoChainedInnerName(outerRun, innerRun protoRun) string {
+	suffix := mihomoChainSuffix
+	if outerRun.isMASQUE() {
+		suffix = "-in-MASQUE"
+	}
+	return mihomoName(innerRun) + suffix
+}
+
 func renderMihomoConf(o options, endpoint string, run protoRun) ([]byte, error) {
 	proxies, err := mihomoProxies(o, endpoint, run)
 	if err != nil {
@@ -392,18 +403,19 @@ func mihomoOpenVPNProxy(p ovpnProfile, capMTU int) []kv {
 	)
 }
 
-// openvpnTransportSupported reports whether this core can bring up an OpenVPN
-// outbound with the transport the relay's profile asks for.
-//
-// UDP is not usable: mihomo's openvpn outbound dials through dialer-proxy, a
-// TCP-shaped dialer, so a UDP transport never establishes. Measured on the
-// user's network, three UDP relays (JP 138.64.81.88, JP 110.1.221.88, KR
-// 59.21.68.164) each spent the full 32s handshake window with every dial timing
-// out — 24 `context deadline exceeded` lines in one core log — while TCP relays
-// on the same carrier linked in 10–20s and carried 464 KB/s. A pinned UDP node
-// therefore cost 3.7 minutes of retries and still failed.
-func openvpnTransportSupported(proto string) bool {
-	return !strings.EqualFold(strings.TrimSpace(proto), "udp")
+// openvpnTransportExperimental 标识 UDP 中继。核对 mihomo v1.19.35 源码后，
+// OpenVPN outbound 会以 dialer.DialContext(ctx,"udp",...) 建链，proxydialer
+// 也支持 UDP ListenPacketContext，所以不能再说“内核完全不支持 UDP”。但本
+// 客户端曾在真实网络测得 UDP 中继持续握手超时，而上游能力与当前网络/版本的
+// 稳定性尚未重新现场验证，因此仍归为实验路径，默认不自动使用。
+func openvpnTransportExperimental(proto string) bool {
+	return strings.EqualFold(strings.TrimSpace(proto), "udp")
+}
+
+// openvpnTransportAllowed 是连接、修复和手动测速共用的唯一放行规则。
+// allowUDP=false 时只允许 TCP；显式打开实验开关后才允许 UDP 进入候选。
+func openvpnTransportAllowed(proto string, allowUDP bool) bool {
+	return allowUDP || !openvpnTransportExperimental(proto)
 }
 
 func normalizeOVPNProfile(p ovpnProfile) ovpnProfile {
@@ -534,13 +546,8 @@ func mihomoProxies(o options, endpoint string, run protoRun) ([][]kv, error) {
 	// inner here would only make Cloudflare drop the inner tunnel's packets: it
 	// routes the 172.16.0.2 every WARP device is assigned, nothing else. The
 	// in-process scan nests two 172.16.0.2 netstacks the same way and works.
-	innerSuffix := mihomoChainSuffix
-	if outer.run.isMASQUE() {
-		// "MASQUE H3 WARP-in-MASQUE" tells the reader which hop type is nested;
-		// "-in-WARP" would describe a wwarp pair even when both hops are masque.
-		innerSuffix = "-in-MASQUE"
-	}
-	inner, err := mihomoProxy(o, mihomoName(run)+innerSuffix, endpoint, run, nestedMTU(o.mtu), confDNSList(o))
+	// 内层名由共享函数决定，确保这里的 proxies 与 client.go 的代理组引用一致。
+	inner, err := mihomoProxy(o, mihomoChainedInnerName(outer.run, run), endpoint, run, nestedMTU(o.mtu), confDNSList(o))
 	if err != nil {
 		return nil, err
 	}

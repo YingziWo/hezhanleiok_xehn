@@ -49,7 +49,6 @@ func runConnectSubscription(ctx context.Context, opts options) error {
 	opts.speedGate = false
 	// A stale chain from an earlier mode A run must not leak into the render.
 	outer = nil
-	chainUserProto = ""
 
 	// Auto-select resolves here, not only in the settings snapshot: a repair
 	// rebuilds options from state.json + settings.json and must reach the same
@@ -305,6 +304,10 @@ func subscriptionRelayCandidates(opts options) ([]vpnGateNode, error) {
 		if len(nodes) == 0 {
 			return nil, fmt.Errorf("VPN Gate 节点列表为空：请先在出口地区里刷新节点")
 		}
+	}
+	nodes = filterVPNGateRelaysByTransport(nodes, opts.openvpnAllowUDP)
+	if len(nodes) == 0 {
+		return nil, fmt.Errorf("VPN Gate 当前只有 UDP 实验节点，默认仅使用 TCP；请在出口地区窗口打开“UDP实验”后再试")
 	}
 	if opts.openvpnNodePin != "" {
 		// A pinned relay is the user's choice, but it must not be the ONLY

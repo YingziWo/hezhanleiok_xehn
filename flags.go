@@ -160,6 +160,9 @@ type options struct {
 	// it only decides which node is tried first.
 	openvpnNodePin string
 	openvpnNode    *vpnGateNode
+	// openvpnAllowUDP 是显式启用的实验开关。未开启时 UDP 中继不进入候选；
+	// 开启后仍排在 TCP 之后，只有用户固定 UDP 节点才会优先尝试。
+	openvpnAllowUDP bool
 	// openvpnSpeedGate enables the connect-time speed floor: a working relay
 	// whose measured throughput is below the floor is rotated out. The health
 	// repair leaves it off — a repair must restore the session, not shop for a
@@ -182,11 +185,20 @@ type options struct {
 	// does. The connect path uses it to notice a TUN adapter that mihomo
 	// refused to create but did not die over. Never a flag.
 	coreTap func(string)
+	// tunMonitor 由 GUI 连接任务创建并通过 coreTap 更新，startAndVerify 在返回
+	// 成功状态前读取它，避免只有日志知道 TUN 创建失败而界面仍显示已连接。
+	tunMonitor *tunLaunchMonitor
 
 	// outerAutoPicked records that a chained connect picked the outer
 	// endpoint itself (as opposed to a -through the user asked for), so the
 	// fresh-scan retry knows it may re-pick it. Never a flag.
 	outerAutoPicked bool
+	// sessionProto 保存用户最初选择的协议名（包括 wwarp/masque-mm）。链式
+	// 连接会把 opts.proto 改写为承运协议，健康修复也必须靠它恢复真实拓扑；
+	// 递归重扫时继续保留，不能把用户协议误记成外层 wg/awg/masque。
+	sessionProto string
+	// hostChecked 表示本次连接已经通过启动前的宿主机联网检查，递归重扫不重复探测。
+	hostChecked bool
 }
 
 // ipFamily resolves the tunnel's address family. The CLI's -6 has always meant
@@ -531,6 +543,7 @@ func setupConnectFlags(fs *flag.FlagSet, o *options) {
 	fs.StringVar(&o.psiphonExe, "psiphon-exe", "", "")
 	fs.BoolVar(&o.openvpnMode, "openvpn", false, "")
 	fs.StringVar(&o.openvpnRegion, "openvpn-region", "", "")
+	fs.BoolVar(&o.openvpnAllowUDP, "openvpn-allow-udp", false, "")
 	// Mode B from the command line: -sub imports the subscription into this run
 	// only. It never writes settings.json, so a headless test cannot leave a
 	// user's GUI install pointing at a test subscription.
