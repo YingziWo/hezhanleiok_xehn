@@ -1132,6 +1132,8 @@ func runHealthGuard(args []string) int {
 			log.SetFlags(log.LstdFlags)
 		}
 	}
+	// guard 是独立进程，必须自己初始化资源快照；放在日志重定向之后以便报告可落盘。
+	logRuntimeResourcesReport()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	opts := options{mixedPort: *mixedPort, apiPort: *apiPort}
