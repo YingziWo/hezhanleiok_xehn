@@ -368,12 +368,10 @@ func (u *natUI) paintHomeUptime(c *walk.Canvas, g homeGeo) {
 // Connect key (v5 tech hexagon)
 // ---------------------------------------------------------------------------
 
-// paintConnectButton is the focal control: a rounded pointy-top hexagon with a
-// vertical state gradient, an outer trace ring with vertex nodes, side bracket
-// handles, an inner trace and a top gloss. The state word sits inside under the
-// white mark. Motion never rotates: connecting expands two hexagon pulse rings
-// and sweeps a scan band top-to-bottom while the brackets breathe; connected
-// pulses once per 3.4s and drifts the gloss sideways; idle only breathes halo.
+// paintConnectButton 是首页主按钮：圆角尖顶六边形、状态渐变、外圈节点、
+// 两侧括弧、内圈轨迹与顶部高光。连接中不再做按钮整体呼吸或扫描闪烁，只让
+// 一个细蓝色六边形从外框向实体按钮方向内收，表示后台仍在积极建链；已连接
+// 保留由内向外扩展的绿色环，取消/断开沿用橙色的原有状态动画。
 func (u *natUI) paintConnectButton(c *walk.Canvas, cx, cy, r float64) {
 	face := u.m.connectFace()
 	connecting := face == connectFaceConnecting || face == connectFaceCancelling || face == connectFaceDisconnecting
@@ -428,8 +426,8 @@ func (u *natUI) paintConnectButton(c *walk.Canvas, cx, cy, r float64) {
 	glowStr += amp * (0.5 + 0.5*math.Sin(2*math.Pi*t/period))
 	u.glowAlpha(c, cx, cy, R+30, R+30, ring, glowStr, 0)
 
-	// Expanding hexagon pulses: two staggered while connecting, one slow once
-	// the tunnel is up. Scale + fade only, no rotation anywhere.
+	// 已连接的绿色细环保持由内向外，取消/断开仍沿用原来的橙色外扩环。
+	// 连接中的蓝色内收环在主体之后单独绘制，避免被后续光晕和外圈盖住。
 	if motion {
 		for _, off := range []float64{0, 1.2} {
 			ph := math.Mod(t+off, 2.4) / 2.4
@@ -488,6 +486,14 @@ func (u *natUI) paintConnectButton(c *walk.Canvas, cx, cy, r float64) {
 	}
 	u.hexStroke(c, mix(mid, rx(255, 255, 255), rimA), u.hexPoints(cx, cy, R, R*0.2), 1.2)
 	u.hexStroke(c, mix(mid, rx(255, 255, 255), 0.16), u.hexPoints(cx, cy, R*0.826, R*0.16), 1.2)
+	// 蓝色连接中环最后绘制在实体按钮、光晕和外圈轨迹之上。浅色主题下
+	// 低比例 accent 与背景接近，旧顺序会被后面 AlphaBlend 的光晕进一步冲淡；
+	// 现在保持至少约64%主题蓝，确保细线在整个内收周期都清晰可见。
+	if face == connectFaceConnecting {
+		radius, alpha := connectingInwardHexFrame(R, t)
+		visibleMix := 0.55 + 0.45*alpha
+		u.hexStroke(c, mix(base, ring, visibleMix), u.hexPoints(cx, cy, radius, R*0.2), 2)
+	}
 
 	// 只有完全接管时才画白色对勾；降级态保留电源符号，避免橙色按键仍用
 	// 对勾暗示“一切已就绪”。
@@ -529,6 +535,28 @@ func (u *natUI) paintConnectButton(c *walk.Canvas, cx, cy, r float64) {
 	// Hit area is the key's bounding circle plus a small margin. It stays
 	// clickable while connecting: that click cancels the attempt.
 	u.addSpot("connect", u.r(cx-r-8, cy-r-8, (r+8)*2, (r+8)*2), clickable)
+}
+
+const (
+	connectingInwardPeriod    = 2.8  // 每个内收周期秒数
+	connectingInwardOuter     = 1.15 // 与外圈轨迹环衔接
+	connectingInwardInner     = 1.045
+	connectingInwardMinAlpha  = 0.20
+	connectingInwardPeakAlpha = 0.24
+)
+
+// connectingInwardHexFrame 返回连接中细蓝色六边形在时刻 t 的半径与透明度。
+// 半径从外圈向实体边缘平滑内收；透明度在周期中段略高，保证整个期间都可见。
+// 单独抽出纯函数便于验证方向与上下界，不依赖窗口消息循环。
+func connectingInwardHexFrame(R, t float64) (radius, alpha float64) {
+	ph := math.Mod(t, connectingInwardPeriod) / connectingInwardPeriod
+	if ph < 0 {
+		ph += 1
+	}
+	e := ph * ph * (3 - 2*ph)
+	radius = R * (connectingInwardOuter - (connectingInwardOuter-connectingInwardInner)*e)
+	alpha = connectingInwardMinAlpha + connectingInwardPeakAlpha*math.Sin(math.Pi*ph)
+	return radius, alpha
 }
 
 // ---------------------------------------------------------------------------
@@ -1852,10 +1880,8 @@ func (u *natUI) paintVPNRegionPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 	}
 }
 
-// vpnProbeProgressRow sits directly under the 延迟测试 button. It shows the
-// scope (全部 / 指定国家 / 指定节点), the done/total counter, the node currently
-// being tested and a thin progress bar. Nothing here runs automatically: the
-// counters are only set by a manual button press.
+// vpnProbeProgressRow 位于“延迟测试”按钮下方，显示测速范围、完成数、当前节点和进度条。
+// 手动按钮与“UDP 模式 + 速度优先”的刷新后自动排序共用这组展示字段。
 func (u *natUI) vpnProbeProgressRow(c *walk.Canvas, x, y, w, h float64) {
 	bar := u.r(x+16, y+2, w-32, h-6)
 	u.fillRound(c, th.chip, bar, 6)
@@ -2002,7 +2028,12 @@ type probeCarrier struct {
 // prepareProbeCarrier resolves a WARP endpoint + account for the probe. It runs
 // off the GUI thread (account registration / a scan can take seconds).
 func (u *natUI) prepareProbeCarrier() (*probeCarrier, error) {
-	proto := u.m.proto
+	return prepareVPNProbeCarrier(u.ctx, u.m.set, u.m.proto, u.m.pin)
+}
+
+// prepareVPNProbeCarrier 用调用方捕获的设置快照寻找测速底座。
+// 自动 UDP 排序在后台运行时不能继续读取正在变化的界面模型，因此把设置显式传入。
+func prepareVPNProbeCarrier(ctx context.Context, set clientSettings, proto, pin string) (*probeCarrier, error) {
 	if protoChained(proto) {
 		proto = protoAWG
 	}
@@ -2012,8 +2043,8 @@ func (u *natUI) prepareProbeCarrier() (*probeCarrier, error) {
 		proto = protoAWG
 	}
 	o := defaultConnectOptions(proto, false, false)
-	u.m.set.apply(&o)
-	if err := ensureAccount(u.ctx, o); err != nil {
+	set.apply(&o)
+	if err := ensureAccount(ctx, o); err != nil {
 		return nil, err
 	}
 	var results []cachedEndpoint
@@ -2025,7 +2056,7 @@ func (u *natUI) prepareProbeCarrier() (*probeCarrier, error) {
 	if cs, ok := cachedScanFor(plainScanIdentity(proto, scanFamilyV6())); ok {
 		results = cs.Results
 	}
-	prefer := u.m.pin
+	prefer := pin
 	if st, err := loadState(); err == nil && st.Endpoint != "" && prefer == "" && st.Proto == proto {
 		prefer = st.Endpoint
 	}
@@ -2041,20 +2072,9 @@ func (u *natUI) prepareProbeCarrier() (*probeCarrier, error) {
 	return &probeCarrier{opts: o, ce: best, run: mustParseProto(proto)}, nil
 }
 
-// probeRenderConfig 是测速 Render 回调的占位实现：生成一个含 openvpn 出站与
-// MATCH 规则的最小 mihomo YAML。端口取 DefaultProbeConfig 的独立端口，
-// rewriteProbePorts 会在每个节点/并发槽上再覆盖成真正隔离的端口。
-//
-// 注意：这里只搭出配置骨架，openvpn 出站真正需要的证书、加密参数来自
-// vpnGateNode.Profile，尚未接入——握手不会成功。需主代理后续接真实渲染：
-// 用 nodeID 找回节点并展开 mihomo 的 openvpn 字段，替换本方法即可。
-// probeRenderConfig renders a REAL OpenVPN outbound for one relay. The probe
-// must prove an actual OpenVPN handshake and carry real download bytes, so a
-// stub proxy with only an IP and port is not enough: the certificate/cipher
-// material comes from the cached VPN Gate profile, exactly as a connect does.
-// The probe runner overwrites mixed-port / external-controller with isolated
-// ports, so the values written here only have to be syntactically valid.
-// No GEOIP/GEOSITE rules: the isolated WorkDir has no geodata.
+// probeRenderConfig 为单节点生成可真实握手的 OpenVPN 出站与 MATCH 规则。
+// 证书和加密参数完整取自缓存中的 VPN Gate Profile；探针运行器随后把监听端口
+// 改写为每个并发槽独立的端口，隔离目录也不依赖 Geo 数据。
 func (u *natUI) probeRenderConfig(nodeID string) ([]byte, error) {
 	cfg := DefaultProbeConfig()
 	var node *vpnGateNode
@@ -2067,35 +2087,30 @@ func (u *natUI) probeRenderConfig(nodeID string) ([]byte, error) {
 	if node == nil {
 		return nil, fmt.Errorf("测速找不到节点 %s，请先刷新节点列表", nodeID)
 	}
-	// Subscription mode: the relay has to be dialled through the front node,
-	// exactly like the real session does. Probing it directly measured a route
-	// the session never takes — and on a network where vpngate.net is blocked,
-	// every row failed while the session itself was fine.
-	if u.m.set.ConnMode == "subscription" {
-		o := options{}
-		u.m.set.apply(&o)
-		prof, perr := parseOVPNProfile(node.Profile)
-		if perr != nil {
-			return nil, fmt.Errorf("节点 %s 的 OpenVPN 配置无效: %w", nodeID, perr)
-		}
-		return probeSubscriptionExitConfig(o, prof, cfg.MixedPort, cfg.APIPort)
+	subMode := u.m.set.ConnMode == "subscription"
+	var subOpts options
+	if subMode {
+		u.m.set.apply(&subOpts)
 	}
-	// WARP mode: probe through the same WARP base the session uses. A direct
-	// dial says nothing about a relay that is only reachable through the tunnel.
-	if c := u.probeCarrier; c != nil {
-		prof, perr := parseOVPNProfile(node.Profile)
-		if perr != nil {
-			return nil, fmt.Errorf("节点 %s 的 OpenVPN 配置无效: %w", nodeID, perr)
-		}
-		return probeCarrierExitConfig(c.opts, c.ce, c.run, prof, cfg.MixedPort, cfg.APIPort)
-	}
+	return renderVPNProbeConfig(*node, subMode, subOpts, u.probeCarrier, cfg.MixedPort, cfg.APIPort)
+}
+
+// renderVPNProbeConfig 是手动测速与 UDP 自动排序共用的配置渲染入口。
+// 订阅模式沿真实会话的前置节点拨号；WARP 模式沿同一 WARP 底座；只有无底座时才退回直连。
+func renderVPNProbeConfig(node vpnGateNode, subMode bool, subOpts options, carrier *probeCarrier, mixedPort, apiPort int) ([]byte, error) {
 	profile, err := parseOVPNProfile(node.Profile)
 	if err != nil {
-		return nil, fmt.Errorf("节点 %s 的 OpenVPN 配置无效: %w", nodeID, err)
+		return nil, fmt.Errorf("节点 %s 的 OpenVPN 配置无效: %w", node.id(), err)
+	}
+	if subMode {
+		return probeSubscriptionExitConfig(subOpts, profile, mixedPort, apiPort)
+	}
+	if carrier != nil {
+		return probeCarrierExitConfig(carrier.opts, carrier.ce, carrier.run, profile, mixedPort, apiPort)
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "mixed-port: %d\n", cfg.MixedPort)
-	fmt.Fprintf(&b, "external-controller: 127.0.0.1:%d\n", cfg.APIPort)
+	fmt.Fprintf(&b, "mixed-port: %d\n", mixedPort)
+	fmt.Fprintf(&b, "external-controller: 127.0.0.1:%d\n", apiPort)
 	b.WriteString("mode: rule\nlog-level: info\nproxies:\n")
 	writeYAML(&b, mihomoOpenVPNProxy(profile, 0), "  ", "- ")
 	fmt.Fprintf(&b, "rules:\n  - MATCH,%s\n", mihomoOpenVPNName)
