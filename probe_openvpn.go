@@ -151,6 +151,21 @@ const (
 // errProbeBudget 表示全局下载预算耗尽、该节点跳过下载（并非节点本身故障）。
 var errProbeBudget = errors.New("总下载流量预算已用尽，跳过该节点下载")
 
+// openVPNProbeSerial 串行化本进程内的 OpenVPN 探针批次。
+// RunOpenVPNProbe 的每个并发槽固定使用 47890/49090 起始的一组端口；手动测速、
+// 刷新后自动排序和连接前补测若同时进入，会争用同一端口并把健康节点误判为启动失败。
+// 这里用容量 1 的通道排队，并允许等待中的调用随自身 ctx 取消退出。
+var openVPNProbeSerial = make(chan struct{}, 1)
+
+func acquireOpenVPNProbeSlot(ctx context.Context) (func(), error) {
+	select {
+	case openVPNProbeSerial <- struct{}{}:
+		return func() { <-openVPNProbeSerial }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 // DefaultProbeConfig 返回默认参数：默认测全部节点（TopN=0）、单节点 48KiB、
 // 总上限 16MiB、单节点 30s、并发 6、独立端口。
 //
@@ -269,6 +284,11 @@ func RunOpenVPNProbe(ctx context.Context, cfg ProbeConfig, nodes []ProbeNode) []
 	if cfg.CoreBin == "" {
 		return failAll(errors.New("未定位到 mihomo.exe（CoreBin 为空）"))
 	}
+	releaseProbeSlot, lockErr := acquireOpenVPNProbeSlot(ctx)
+	if lockErr != nil {
+		return failAll(lockErr)
+	}
+	defer releaseProbeSlot()
 	if err := os.MkdirAll(cfg.WorkDir, 0o755); err != nil {
 		return failAll(fmt.Errorf("创建隔离 WorkDir 失败: %w", err))
 	}
