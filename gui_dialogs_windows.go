@@ -542,7 +542,8 @@ func orEmpty(s, fallback string) string {
 // untagged build reports "dev", which would otherwise render as "vdev".
 func shortVersion() string {
 	if v := resolveVersion(); v != "dev" {
-		return "v" + v
+		// pack.ps1 与 Git tag 常带前导 v；界面统一只显示一个 v。
+		return "v" + strings.TrimPrefix(v, "v")
 	}
 	return tr("开发版")
 }
