@@ -98,7 +98,7 @@ var (
 
 // The API hands this list out per account, but it is the same everywhere and
 // usque's own config.json has no port field at all, so it is a constant.
-var masqueEndpointPorts = []int{443, 500, 1701, 4500, 4443, 8443, 8095}
+var masqueEndpointPorts = append([]int(nil), defaultRuntimeNetworkResources().MasquePorts...)
 
 // Every address times every port, the same count for either family - what one
 // find-sni round probes, and how wide its tunnel pool defaults to so the round
