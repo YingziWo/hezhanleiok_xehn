@@ -11,7 +11,7 @@ import (
 // udpAutoRankConcurrency 限制自动排序同时启动的临时内核数。
 // 手动延迟测试默认并发 10 是为尽快得到结果；自动刷新发生在后台，降低到 4 可减少
 // 公共中继和前置信道被测试自身打满而误超时的概率，也把常驻资源占用控制在较低水平。
-const udpAutoRankConcurrency = 4
+var udpAutoRankConcurrency = 4
 
 // vpnGateAutoRankSummary 汇总一次 UDP 专用池自动测速，供日志和界面进度使用。
 // Usable 包含真实下载测速成功以及“握手成功但下载样本不足”的可用节点；
