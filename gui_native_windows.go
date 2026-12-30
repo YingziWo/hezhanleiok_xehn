@@ -1605,11 +1605,9 @@ func (u *natUI) statusLoop() {
 }
 
 func (u *natUI) spinLoop() {
-	// 16ms (~60fps) drives the connect button while a connect/disconnect is in
-	// flight, and the page-switch slide. On the home page the hexagon's slow
-	// breathing glow (2.2-4.5s cycles) only needs ~7.5fps (every 8th tick), so
-	// idle repaints cost half what they did at 15fps on old machines; other
-	// pages cost nothing when nothing animates.
+	// 16ms tick 驱动页面切换与状态计时。首页只让“连接中”的细蓝框以约30fps
+	// 内收；已连接/空闲的慢周期光晕约7.5fps，取消、断开与非首页保持低频，
+	// 空闲时其他页面不做无意义重绘。
 	t := time.NewTicker(16 * time.Millisecond)
 	defer t.Stop()
 	for {
@@ -1628,9 +1626,17 @@ func (u *natUI) spinLoop() {
 				if hidden {
 					return
 				}
-				// 连接中采用静态按钮，只按秒刷新经过时间。原 30fps 局部/全量
-				// 混合重绘在核心日志并发刷新时会出现小方块、按钮、文字交替
-				// 闪烁；去掉高频帧和动态装饰后，日志写入不再影响按钮外观。
+				// 蓝色“连接中”只恢复一个内收细六边形。仅在首页以约30fps请求
+				// 完整缓冲帧，不混用局部位图；其余按钮装饰仍静态，取消/断开
+				// 以及其他页面继续按秒刷新，避免旧的小方块/文字交叉闪烁。
+				if u.m.page == pageHome && u.m.connectFace() == connectFaceConnecting {
+					if u.m.spin%2 == 0 {
+						if !u.invalidateKeyBox() {
+							u.invalidate()
+						}
+					}
+					return
+				}
 				if u.m.spin%62 != 0 {
 					return
 				}
@@ -1746,12 +1752,9 @@ func (u *natUI) reloadEndpoints(force bool) {
 	u.applyEndpoints(proto, outer, inner)
 }
 
-// refreshVPNGatePool reloads the VPN Gate country list for the OpenVPN region
-// dropdown. The cached list answers immediately; a stale or empty cache is
-// refreshed off-thread. The fetch tries direct HTTPS, then the live mixed port,
-// then a throwaway WARP tunnel — the last one is what makes the list work on
-// networks that block vpngate.net (and when the selected WARP endpoint died).
-// force (optional) skips the cache age check, for the popup's retry action.
+// refreshVPNGatePool 重新获取 VPN Gate 列表。缓存仍新鲜时直接显示；过期或强制刷新时
+// 在后台并发尝试各来源。正式 UDP 模式且节点排序为“速度优先”时，合并后的 UDP 快照
+// 还必须完成真实测速和排序后才落盘；关闭节点排序时保持原来的直接保存路径。
 func (u *natUI) refreshVPNGatePool(force ...bool) {
 	if u.m.vpnPoolBusy {
 		if len(force) > 0 && force[0] {
@@ -1760,8 +1763,19 @@ func (u *natUI) refreshVPNGatePool(force ...bool) {
 		}
 		return
 	}
+	if u.refreshBlockedByActiveConnect() {
+		return
+	}
+	// 自动 UDP 排序与手动延迟测试共用隔离探针端口；手动测试未结束时先等待，
+	// 避免两批临时 mihomo 进程争用同一组 47890/49090 端口。
+	if u.m.vpnProbeBusy && vpnGateAutoRankEnabled(u.m.set) {
+		u.addLog(tr("延迟测试正在进行中"), false)
+		u.invalidate()
+		return
+	}
 	forced := len(force) > 0 && force[0]
 	udpOnly := u.m.set.OpenVPNUDPOnly
+	autoRank := vpnGateAutoRankEnabled(u.m.set)
 	nodes, at := loadVPNGateCacheFor(udpOnly)
 	stale := forced || len(nodes) == 0 || time.Since(at) >= vpnGateCacheTTL
 	if len(nodes) > 0 {
@@ -1775,8 +1789,22 @@ func (u *natUI) refreshVPNGatePool(force ...bool) {
 	u.m.vpnPoolBusy = true
 	u.m.vpnPoolNote = tr("正在获取 VPN Gate 节点…")
 	u.addLog(tr("正在获取 VPN Gate 节点…"), false)
+	// 先把设置快照下来，探测线程不再读取可能在刷新期间变化的界面模型。
+	probeSet := u.m.set
+	probeProto := u.m.proto
+	probePin := u.m.pin
+	if autoRank {
+		u.m.vpnProbeBusy = true
+		u.m.vpnProbeDone = 0
+		u.m.vpnProbeTotal = 0
+		u.m.vpnProbeOK = 0
+		u.m.vpnProbeFail = 0
+		u.m.vpnProbeCurrent = tr("准备中")
+		u.m.vpnProbeNote = tr("节点排序")
+	}
 	u.invalidate()
 	go func() {
+		var autoSummary vpnGateAutoRankSummary
 		fresh, route, err := u.fetchVPNGatePool()
 		if len(fresh) > 0 {
 			fresh = filterVPNGateCacheNodes(fresh, udpOnly)
@@ -1785,38 +1813,88 @@ func (u *natUI) refreshVPNGatePool(force ...bool) {
 			}
 		}
 		if len(fresh) > 0 {
-			// Replace, never accumulate. VPN Gate's list is live: a relay that
-			// is absent from this snapshot may already be offline, so carrying
-			// it forward from an earlier fetch would offer dead exits and make
-			// 刷新 meaningless. What a refresh delivers is exactly what the API
-			// says right now.
+			// 刷新始终替换旧列表而不跨轮累积；时间戳、压缩上限和来源排序先完成，
+			// 自动测速排序随后只在 UDP+速度优先路径上覆盖顺序。
 			fresh = capVPNGatePool(fresh)
-			saveVPNGateCacheFor(fresh, time.Now(), udpOnly)
-			// Paint before the second pass. The cheap sources already answered;
-			// holding the list back for a tunnel handshake would reintroduce
-			// exactly the delay this refresh exists to remove.
+			if !autoRank {
+				saveVPNGateCacheFor(fresh, time.Now(), udpOnly)
+			}
+			// 先画出快速来源拿到的列表；其他出口补充和自动测速都在后台继续。
 			u.sync(func() {
 				u.m.vpnNodes = fresh
 				u.m.vpnCountries = vpnGateCountries(fresh)
-				// A refresh is a pure list fetch: rows stay 未检测 until the
-				// user presses 延迟测试. No TCP probe runs here.
 				u.m.vpnMeasured = false
-				u.m.vpnPoolNote = tr("正在从其他出口补充节点…")
+				if autoRank {
+					u.m.vpnPoolNote = tr("准备中")
+				} else {
+					u.m.vpnPoolNote = tr("正在从其他出口补充节点…")
+				}
 				u.addLog(trf("VPN Gate 节点获取成功：%d 个节点，%d 个国家（%s）",
 					len(fresh), len(u.m.vpnCountries), tr(route)), false)
 				u.invalidate()
 			})
-			fresh = u.supplementVPNGatePool(fresh, udpOnly)
+			fresh = u.supplementVPNGatePool(fresh, udpOnly, !autoRank)
+			if autoRank && len(fresh) > 0 {
+				u.sync(func() {
+					u.m.vpnPoolNote = tr("测试中…")
+					u.m.vpnProbeDone = 0
+					u.m.vpnProbeTotal = len(fresh)
+					u.m.vpnProbeCurrent = tr("准备中")
+					u.addLog(trf("开始延迟测试：%s，共 %d 个节点（真实 OpenVPN 握手 + 下载）", tr("节点排序"), len(fresh)), false)
+					u.invalidate()
+				})
+				ranked, summary := u.autoRankUDPVPNGatePool(u.ctx, fresh, probeSet, probeProto, probePin)
+				autoSummary = summary
+				fresh = ranked
+				// 自动测速可能因取消或探测设施故障保留未排序原池；仍保存最新上游快照，
+				// 避免一次探测故障反而丢掉刚获取的可用资源。
+				saveVPNGateCacheFor(fresh, time.Now(), udpOnly)
+			}
 		}
 		u.sync(func() {
 			u.m.vpnPoolBusy = false
 			u.m.vpnPoolNote = ""
+			if autoRank {
+				u.m.vpnProbeBusy = false
+				u.m.vpnProbeCurrent = ""
+				if len(fresh) > 0 {
+					if autoSummary.Err != nil {
+						u.m.vpnProbeDone = 0
+						u.m.vpnProbeTotal = 0
+						u.m.vpnProbeOK = 0
+						u.m.vpnProbeFail = 0
+						u.addLog(trf("UDP 节点自动测速已跳过：%s；已保留原始节点顺序", vpnShortErr(autoSummary.Err)), true)
+					} else if autoSummary.Total > 0 {
+						u.m.vpnProbeDone = autoSummary.Total
+						u.m.vpnProbeTotal = autoSummary.Total
+						u.m.vpnProbeOK = autoSummary.Usable
+						u.m.vpnProbeFail = autoSummary.Failed
+						u.m.vpnMeasured = true
+						if u.m.probeResults == nil {
+							u.m.probeResults = map[string]probeResult{}
+						}
+						for _, n := range fresh {
+							if n.AutoRankState == "" {
+								continue
+							}
+							u.m.probeResults[n.id()] = probeResult{
+								State: n.AutoRankState,
+								MS:    n.AutoRankMS,
+								Bps:   n.AutoRankBps,
+								Err:   n.AutoRankErr,
+							}
+						}
+						u.addLog(trf("UDP 节点自动测速完成：可用 %d / 未确认 %d（共 %d 个节点）",
+							autoSummary.Usable, autoSummary.Failed, autoSummary.Total), false)
+					}
+				}
+			}
 			switch {
 			case len(fresh) > 0:
-				// Already painted; the supplement may have replaced the slice.
+				// 已提前绘制；这里吸收补充与测速后的最终切片。
 				u.m.vpnNodes = fresh
 				u.m.vpnCountries = vpnGateCountries(fresh)
-				u.m.vpnMeasured = false
+				u.m.vpnMeasured = autoRank && autoSummary.Total > 0 && autoSummary.Err == nil
 			case len(u.m.vpnNodes) == 0:
 				if err != nil {
 					u.m.vpnPoolNote = trf("节点列表获取失败：%s（点击重试）", vpnShortErr(err))
@@ -1826,8 +1904,7 @@ func (u *natUI) refreshVPNGatePool(force ...bool) {
 					u.addLog(tr("VPN Gate 节点获取失败：节点列表为空"), true)
 				}
 			default:
-				// Keep the stale countries usable; the note is only shown when
-				// the popup has nothing else to display.
+				// 刷新失败时保留旧列表可用，只在没有新内容时显示失败说明。
 				u.m.vpnPoolNote = ""
 				if err != nil {
 					u.addLog(trf("VPN Gate 节点刷新失败：%s（沿用缓存列表）", vpnShortErr(err)), true)
@@ -1855,7 +1932,8 @@ func (u *natUI) refreshVPNGatePool(force ...bool) {
 //
 // Failure is silent by design. The cheap sources already painted a usable list;
 // a dead tunnel must not turn a successful refresh into an error.
-func (u *natUI) supplementVPNGatePool(base []vpnGateNode, udpOnly bool) []vpnGateNode {
+// persist=false 由自动测速路径使用：此时先合并并显示，等完整 UDP 池测速排序后再统一落盘。
+func (u *natUI) supplementVPNGatePool(base []vpnGateNode, udpOnly, persist bool) []vpnGateNode {
 	extra, label, err := u.fetchVPNGatePoolFromOtherEgress()
 	if err != nil {
 		u.sync(func() {
@@ -1897,7 +1975,9 @@ func (u *natUI) supplementVPNGatePool(base []vpnGateNode, udpOnly bool) []vpnGat
 		})
 		return base
 	}
-	saveVPNGateCacheFor(merged, time.Now(), udpOnly)
+	if persist {
+		saveVPNGateCacheFor(merged, time.Now(), udpOnly)
+	}
 	u.sync(func() {
 		u.m.vpnNodes = merged
 		u.m.vpnCountries = vpnGateCountries(merged)
@@ -2637,6 +2717,11 @@ func (u *natUI) action(id string) {
 			}
 			udpNodes := filterVPNGateCacheNodes(source, true)
 			needRefresh := len(udpNodes) == 0 || mixedAt.IsZero() || time.Since(mixedAt) >= vpnGateCacheTTL
+			// 从混合池复制出来的 UDP 节点没有自动测速结论；速度优先开启时立即强制刷新，
+			// 让新专用池经过真实测速后再成为最终缓存，而不是等到下次手动刷新才生效。
+			if vpnGateUDPNeedsAutoRank(m.set, udpNodes) {
+				needRefresh = true
+			}
 			saveVPNGateCacheFor(udpNodes, mixedAt, true)
 			m.vpnNodes = udpNodes
 			m.vpnCountries = vpnGateCountries(udpNodes)
@@ -2876,6 +2961,9 @@ func (u *natUI) action(id string) {
 func (u *natUI) doConnect() {
 	m := u.m
 	if m.connecting || m.working {
+		return
+	}
+	if u.connectBlockedByVPNGateRefresh() {
 		return
 	}
 	// TUN without admin cannot work, and the pipeline's own refusal is a single
@@ -3217,6 +3305,9 @@ func (u *natUI) doSwitch() {
 	if m.working || m.connecting {
 		return
 	}
+	if u.connectBlockedByVPNGateRefresh() {
+		return
+	}
 	m.connecting = true
 	m.working = true
 	u.addLog("切换协议：断开当前连接并重连…", false)
@@ -3233,6 +3324,9 @@ func (u *natUI) doSwitch() {
 func (u *natUI) reconnectForPreset() {
 	m := u.m
 	if m.working || m.connecting {
+		return
+	}
+	if u.connectBlockedByVPNGateRefresh() {
 		return
 	}
 	m.connecting = true
