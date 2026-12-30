@@ -2,6 +2,11 @@ name: Build Windows App XEHN
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: "可选版本号；留空时按固定源码提交生成稳定版本"
+        required: false
+        default: ""
 
 jobs:
   build:
@@ -22,9 +27,8 @@ jobs:
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
-        # 1. 安装 rsrc 工具（嵌入图标与视觉样式清单）
-        $pkg = "github" + ".com/akavel/rsrc@latest"
-        go install $pkg
+        # 1. 安装固定版本资源工具（嵌入图标、manifest 与版本信息）
+        go install github.com/josephspurrier/goversioninfo/cmd/goversioninfo@v1.7.0
 
         # 2. 下载 mihomo 核心及国内分流规则库
         New-Item -ItemType Directory -Force -Path core | Out-Null
@@ -82,12 +86,30 @@ jobs:
 
     - name: Run pack.ps1
       shell: pwsh
+      env:
+        XEHN_SIGN_PFX_BASE64: ${{ secrets.XEHN_SIGN_PFX_BASE64 }}
+        XEHN_SIGN_PFX_PASSWORD: ${{ secrets.XEHN_SIGN_PFX_PASSWORD }}
+        XEHN_VERSION: ${{ inputs.version }}
       run: |
         $env:GOPROXY = "https://proxy." + "golang.org,direct"
-        .\pack.ps1
+        $rev = (git rev-parse --short=8 HEAD).Trim()
+        $version = "$env:XEHN_VERSION".Trim()
+        if (-not $version) { $version = "v2.0.0-gha-$rev" }
+        # 使用提交时间而不是本次运行时间，同一提交重建时程序哈希保持稳定。
+        $epoch = [long](git show -s --format=%ct HEAD)
+        $stamp = [DateTimeOffset]::FromUnixTimeSeconds($epoch).UtcDateTime.ToString("yyyyMMdd-HHmm")
+        $packArgs = @{ Version = $version; BuildStamp = $stamp }
+        if ($env:XEHN_SIGN_PFX_BASE64) {
+          $pfx = Join-Path $env:RUNNER_TEMP "xehn-signing.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:XEHN_SIGN_PFX_BASE64))
+          $packArgs.SignPfxPath = $pfx
+          $packArgs.SignPfxPassword = $env:XEHN_SIGN_PFX_PASSWORD
+        }
+        .\pack.ps1 @packArgs
 
     - name: Upload Artifact
       uses: actions/upload-artifact@v4
       with:
-        name: xehn-windows-portable
+        name: xehn-windows-portable-${{ github.run_number }}
         path: dist/XEHN.*.zip
+        retention-days: 14
