@@ -142,9 +142,16 @@ type vpnGateNode struct {
 	// (vpngate-speeds.json), not the API's self-reported speed. It only ranks
 	// candidates; it never excludes one.
 	MeasuredBps int64 `json:"-"`
-	// ProbeState / ProbeMS come from the MANUAL OpenVPN handshake test only:
-	// "" = 未检测, "ok" = real handshake + download passed, "fail" = failed.
-	// Session-local on purpose: a pool refresh resets every row to 未检测.
+	// AutoRank 系列只记录“UDP 模式 + 速度优先”自动测速的结果。
+	// 这些字段会随 UDP 专用快照一起持久化，使重启后仍能恢复快、慢、未确认的排序；
+	// 原来的 ProbeState/MeasuredBps 仍是会话态字段，混合池格式不变。
+	AutoRankState string `json:"auto_rank_state,omitempty"`
+	AutoRankMS    int64  `json:"auto_rank_ms,omitempty"`
+	AutoRankBps   int64  `json:"auto_rank_bps,omitempty"`
+	AutoRankErr   string `json:"auto_rank_err,omitempty"`
+	// ProbeState / ProbeMS 是本次会话的展示状态：手动延迟测试或 UDP 自动排序都会填写。
+	// "" = 未检测，"ok" = 握手与下载通过，"partial" = 握手可用但速率未知，"unverified" = 未确认。
+	// 它们保持会话态；跨重启的自动排序结论单独存到 AutoRank 系列字段。
 	ProbeState string `json:"-"`
 	ProbeMS    int64  `json:"-"`
 	// ProbeErr is the short reason a row failed (端口不可达 / 握手超时 / 下载中断).
@@ -706,7 +713,13 @@ func loadVPNGateCacheFor(udpOnly bool) ([]vpnGateNode, time.Time) {
 	if udpOnly && !strings.EqualFold(strings.TrimSpace(f.Scope), "udp") {
 		return nil, time.Time{}
 	}
-	return filterVPNGateCacheNodes(f.Nodes, udpOnly), f.At
+	nodes := filterVPNGateCacheNodes(f.Nodes, udpOnly)
+	if udpOnly {
+		for i := range nodes {
+			hydrateVPNGateAutoRank(&nodes[i])
+		}
+	}
+	return nodes, f.At
 }
 
 // loadVPNGateCache 是混合池兼容入口，既有调用和测试含义保持不变。
@@ -889,14 +902,30 @@ func saveVPNGateUnderlay(endpoint string) {
 // to it. force skips the cache entirely — a retry after every relay failed must
 // not re-pick the same stale nodes.
 func vpnGateNodesFor(ctx context.Context, results []cachedEndpoint, run protoRun, force bool) ([]vpnGateNode, error) {
-	return vpnGateNodesForMode(ctx, results, run, force, false)
+	return vpnGateNodesForMode(ctx, results, run, force, false, nil)
 }
 
 // vpnGateNodesForMode 按模式读取/刷新独立节点池。udpOnly=true 时只命中
 // vpngate-udp-nodes.json，实时拉取结果也先过滤再落盘；关闭时沿用混合池。
-func vpnGateNodesForMode(ctx context.Context, results []cachedEndpoint, run protoRun, force, udpOnly bool) ([]vpnGateNode, error) {
+// probeBase 非空且节点排序为速度优先时，新拉取的 UDP 池在落盘前完成真实测速排序；
+// 健康修复传 nil，避免自动修复途中为排序额外启动一批探测内核。
+func vpnGateNodesForMode(ctx context.Context, results []cachedEndpoint, run protoRun, force, udpOnly bool, probeBase *options) ([]vpnGateNode, error) {
 	nodes, at := loadVPNGateCacheFor(udpOnly)
 	if !force && len(nodes) > 0 && time.Since(at) < vpnGateCacheTTL {
+		// 升级前留下的新鲜 UDP 缓存可能没有自动测速结果。交互连接在开关同时打开时补测一次，
+		// 但保留原快照时间；探测设施失败不重写时间戳，避免把未排序缓存伪装成刚完成。
+		if probeBase != nil && udpOnly && normalizeRank(probeBase.endpointRank) == rankSpeed && !vpnGatePoolHasAutoRank(nodes) {
+			ranked, summary, ran := autoRankUDPVPNGateNodesForConnect(ctx, nodes, *probeBase, results, run)
+			if ran {
+				stageMsg(fmt.Sprintf("VPN Gate UDP 缓存补测排序：可用 %d（其中测到速率 %d），未确认 %d，跳过 %d；共 %d 个",
+					summary.Usable, summary.Measured, summary.Failed, summary.Skipped, summary.Total))
+				saveVPNGateCacheFor(ranked, at, udpOnly)
+				return ranked, nil
+			}
+			if summary.Err != nil {
+				stageMsg("VPN Gate UDP 缓存自动测速已跳过，保留原始节点顺序：" + summary.Err.Error())
+			}
+		}
 		return nodes, nil
 	}
 	var fresh []vpnGateNode
@@ -955,6 +984,17 @@ func vpnGateNodesForMode(ctx context.Context, results []cachedEndpoint, run prot
 	}
 	// Replace, never accumulate: this is a snapshot of a live list.
 	fresh = capVPNGatePool(fresh)
+	if probeBase != nil && udpOnly && normalizeRank(probeBase.endpointRank) == rankSpeed {
+		ranked, summary, ran := autoRankUDPVPNGateNodesForConnect(ctx, fresh, *probeBase, results, run)
+		fresh = ranked
+		switch {
+		case ran:
+			stageMsg(fmt.Sprintf("VPN Gate UDP 节点自动测速：可用 %d（其中测到速率 %d），未确认 %d，跳过 %d；共 %d 个",
+				summary.Usable, summary.Measured, summary.Failed, summary.Skipped, summary.Total))
+		case summary.Err != nil:
+			stageMsg("VPN Gate UDP 节点自动测速已跳过，保留原始节点顺序：" + summary.Err.Error())
+		}
+	}
 	saveVPNGateCacheFor(fresh, time.Now(), udpOnly)
 	return fresh, nil
 }
@@ -1952,6 +1992,27 @@ func vpnGatePortTier(n vpnGateNode) int {
 func sortVPNGateNodesByLatency(nodes []vpnGateNode) {
 	sort.SliceStable(nodes, func(i, j int) bool {
 		a, b := nodes[i], nodes[j]
+		// 自动测速结果只出现在 UDP 专用池。它比通用启发式规则更具体：
+		// 已测速且可用的节点在前，仅完成握手的节点次之，未测速或未确认节点随后；
+		// 不能因后续一次普通排序把已证明可用的资源排到未确认资源之后。
+		if a.AutoRankState != "" || b.AutoRankState != "" {
+			at, bt := vpnGateAutoRankTier(a), vpnGateAutoRankTier(b)
+			if at != bt {
+				return at < bt
+			}
+			if at == 0 && a.AutoRankBps != b.AutoRankBps {
+				return a.AutoRankBps > b.AutoRankBps
+			}
+			if at == 1 && a.AutoRankMS != b.AutoRankMS {
+				if a.AutoRankMS == 0 {
+					return false
+				}
+				if b.AutoRankMS == 0 {
+					return true
+				}
+				return a.AutoRankMS < b.AutoRankMS
+			}
+		}
 		// Reachability outranks every quality signal. A 家宽 node that timed out
 		// is not better than a 机房 node that answered: ranking class first put
 		// eight dead relays above two working ones, which reads as "the list is
