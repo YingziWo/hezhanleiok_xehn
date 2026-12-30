@@ -239,6 +239,10 @@ func (u *natUI) gotoPage(page string) {
 		u.pageAnimAt = time.Now()
 	}
 	u.m.page = page
+	if page == pageLogs && u.m.runtimeWarningPending {
+		u.addRuntimeResourceModificationWarning(true)
+		u.m.runtimeWarningPending = false
+	}
 	u.m.scroll = 0
 	u.m.dropOpen = ""
 	if page != pageSettings {
