@@ -1841,39 +1841,10 @@ func validateGeoOnStart() {
 // nothing to do with the tunnel: Cloudflare 403s some CN exits, and an echo
 // service can simply be down. One answered request is proof; three refusals
 // are not proof of anything, which is why all three failing is a failure.
-var dataPlaneSources = []string{
-	"https://speed.cloudflare.com/meta",
-	// The IP echo sits before Cloudflare's trace on purpose: VPN Gate exits
-	// intermittently cannot reach Cloudflare at all, and the probe budget used
-	// to be spent entirely on the two Cloudflare sources before this one was
-	// tried. The echo answers with the exit IP, which is what the home tile
-	// needs; the trace only adds colo/city when Cloudflare is reachable.
-	//
-	// This used to be api.ipify.org, which is a false-failure generator: that
-	// hostname resets the TLS handshake from mainland China on *every* attempt
-	// (measured without any tunnel: curl exit 35, "Recv failure: Connection was
-	// reset", HTTP 000). A three-source probe that spends its budget on a
-	// source that can never answer reports a healthy exit as dead — exactly
-	// the "connected, then red errors a moment later" report on an OpenVPN
-	// session whose relay was fine. Only use echoes verified reachable from
-	// the host the probe runs on.
-	"https://api64.ipify.org",
-	"https://www.cloudflare.com/cdn-cgi/trace",
-	// Last resort for exits that blackhole Cloudflare altogether. amazonaws is
-	// an anycast endpoint with no China presence to speak of, so it is a
-	// genuinely independent fourth opinion rather than another Cloudflare path.
-	"https://checkip.amazonaws.com",
-	// A source that carries NO exit IP on purpose, as a reachability backstop.
-	//
-	// Measured on 1.1.52: a subscription exit that sustained 364 KB/s answered
-	// speed.cloudflare.com with a 2xx and an empty body, and timed out on the
-	// three IP echoes. Every source that could name the exit failed while the
-	// tunnel forwarded bytes perfectly — the probe declared a working session
-	// dead and the guard restarted it. A static CDN object proves the one thing
-	// that matters here (bytes cross the tunnel) and is served from infrastructure
-	// the exits above do not share.
-	"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js",
-}
+// 顺序与当前默认保持完全一致：先取出口元数据，再取独立 IP 回显、Cloudflare trace、
+// AWS 回显，最后用无 IP 静态对象作为只证明可转发字节的兜底。启动快照可覆盖该列表，
+// 现有测试仍可定向替换该变量来使用本地 httptest 服务。
+var dataPlaneSources = append([]string(nil), defaultRuntimeSourceResources().DataPlaneURLs...)
 
 // probeTimeout bounds one source's round-trip. Deliberately short: with a dead
 // endpoint the attempt hangs for the whole timeout, and a probe that walks
@@ -2440,13 +2411,9 @@ const (
 	psiphonSpeedRetries      = 1
 )
 
-var throughputPrimaryFmt = "https://speed.cloudflare.com/__down?bytes=%d"
+var throughputPrimaryFmt = defaultRuntimeSourceResources().ThroughputPrimaryURL
 
-var throughputFallbackURLs = []string{
-	"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js",
-	"https://ajax.googleapis.com/ajax/libs/threejs/r84/three.min.js",
-	"https://unpkg.com/three@0.160.0/build/three.min.js",
-}
+var throughputFallbackURLs = append([]string(nil), defaultRuntimeSourceResources().ThroughputFallbackURLs...)
 
 // measureDownBps downloads through the tunnel and returns the achieved bytes per
 // second (0 when the probe could not run at all).
