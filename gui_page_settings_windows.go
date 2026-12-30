@@ -435,11 +435,17 @@ func (u *natUI) paintSetRouting(c *walk.Canvas, x, y, w float64) {
 	cy := u.card(c, x, y, w, setRoutingH, tr("分流规则"))
 	s := u.m.set
 	u.presetRow(c, x, cy, w)
-	// WARP endpoint scan ranks by latency by default; speed-first measures the
-	// top candidates and picks the faster exit. It costs a few extra seconds
-	// per scan, which is the trade this row exposes.
-	u.rowToggle(c, x, cy+52, w, "set:rank", tr("节点排序"),
-		tr("速度优先：多花几秒测速，换取更快的出口"), s.EndpointRank == rankSpeed, true)
+	// UDP 专用池开启后，这个开关同时决定刷新得到的 UDP 资源是否先做真实测速再缓存；
+	// 副标题随当前状态说明实际行为，避免用户只看到通用说明却不知道两者已联动。
+	rankHint := tr("速度优先：多花几秒测速，换取更快的出口")
+	if s.OpenVPNUDPOnly {
+		if s.EndpointRank == rankSpeed {
+			rankHint = tr("UDP 资源刷新后按真实测速排序，较慢或未确认节点后置")
+		} else {
+			rankHint = tr("UDP 资源刷新后直接保存，不自动测速")
+		}
+	}
+	u.rowToggle(c, x, cy+52, w, "set:rank", tr("节点排序"), rankHint, s.EndpointRank == rankSpeed, true)
 
 	// The WARP endpoint pin means nothing in subscription mode — the front node
 	// is picked on the mode page — so the field is inert there instead of
@@ -653,6 +659,25 @@ const (
 	aboutFieldGap = 24.0 // gap between the two field columns
 )
 
+// 关于页文案集中定义，确保界面、翻译表和回归测试使用同一份文字。
+// 底部声明保留原字号体系：第一行正文用 f10/th.text，其余隐私与能力说明
+// 沿用原底部小字 f8/th.dim；助力说明与底部小字同字号、同颜色，右下对齐。
+const (
+	aboutSubtitle     = "本程序开源许可·核心引擎哈希值校验"
+	aboutFreeLine     = "本程序开源免费，可前往发布主页下载。程序仅供学习人工智能系统使用，遵守所在地法律法规"
+	aboutPrivacyLine1 = "本程序只在你的设备上配置一条适配AI环境的私有隧道，"
+	aboutPrivacyLine2 = "不提供、不代理任何服务器资源，部分出口落地地区存在自愿者提供的端点服务，"
+	aboutPrivacyLine3 = "注意保护个人隐私。"
+	aboutPrivacyLine4 = "程序按《现有能力》提供，不对可用性、带宽、速度、适用性做任何承诺。酌情使用！"
+	aboutCreditLine   = "本版软件由开源大模型DeepSeek、闭源大模型ChatGPT的代理CodeX和开源软件cc-switch助力"
+	aboutCreditHeight = 18.0
+)
+
+// aboutCreditY 把助力说明固定在页面内容区右下角，与正文声明留出足够间距。
+func aboutCreditY(bodyY float64) float64 {
+	return bodyY + shellBodyH - aboutCreditHeight
+}
+
 // aboutLayout returns the top of each card, of the link card and of the footer,
 // in design units, for the body's own top edge.
 func aboutLayout(bodyY float64) (card1, card2, card3, links, footer float64) {
@@ -784,12 +809,14 @@ func (u *natUI) paintAbout(c *walk.Canvas, x, y, w float64) {
 		u.addSpot(ln.id, r, true)
 	}
 
-	// Footer: the same sentence the startup notice opens with, kept on the page
-	// so it is still there after the notice has been dismissed.
+	// 底部声明按原有字体层级排版。长隐私说明主动拆成可读短行，避免窄窗口
+	// 因单行省略而丢失适用边界；右下助力说明使用与原底部小字相同的样式。
 	yf := footer
 	u.hline(c, x, yf-7, w, th.line2)
-	u.txt(c, x+2, yf, w-4, 18, tr("本软件开源免费，仅供学习交流使用，禁止售卖！"), u.f.f10, th.text)
-	u.txt(c, x+2, yf+20, w-4, 18,
-		tr("本程序只在你自己的设备上配置一条加密隧道，不提供、不代理任何服务器资源；程序按「现状」提供，不对可用性、速度或适用性作任何承诺。"),
-		u.f.f8, th.dim)
+	u.txt(c, x+2, yf, w-4, 18, tr(aboutFreeLine), u.f.f10, th.text)
+	u.txt(c, x+2, yf+20, w-4, 18, tr(aboutPrivacyLine1), u.f.f8, th.dim)
+	u.txt(c, x+2, yf+38, w-4, 18, tr(aboutPrivacyLine2), u.f.f8, th.dim)
+	u.txt(c, x+2, yf+56, w-4, 18, tr(aboutPrivacyLine3), u.f.f8, th.dim)
+	u.txt(c, x+2, yf+74, w-4, 18, tr(aboutPrivacyLine4), u.f.f8, th.dim)
+	u.textR(c, tr(aboutCreditLine), u.f.f8, th.dim, u.r(x+2, aboutCreditY(y), w-4, aboutCreditHeight))
 }
