@@ -4,10 +4,8 @@ package main
 
 import "testing"
 
-// TestAboutLayoutFitsBody pins the About page's vertical budget. The page does
-// not scroll, so every card, the link card and both footer lines must end above
-// the body's bottom edge: a clipped footer would hide the licence sentence the
-// page exists to carry, and a card that overruns would paint over the next one.
+// TestAboutLayoutFitsBody 固定关于页的垂直预算。页面不滚动，卡片、链接区、
+// 四行底部声明与右下助力说明都必须留在内容区，且声明不能压到助力说明。
 func TestAboutLayoutFitsBody(t *testing.T) {
 	c1, c2, c3, links, footer := aboutLayout(shellBodyY)
 
@@ -28,10 +26,17 @@ func TestAboutLayoutFitsBody(t *testing.T) {
 	}
 
 	bodyBottom := shellBodyY + shellBodyH
-	// Footer: a rule 7px above the text, then two lines 18px each with the
-	// second starting 20px lower.
-	if bottom := footer + 20 + 18; bottom > bodyBottom {
-		t.Fatalf("footer ends at %v, past the body bottom %v", bottom, bodyBottom)
+	// 底部声明第一行与原正文同样高，其余四行从 +20 开始，每行步进 18px。
+	footerBottom := footer + 74 + 18
+	if footerBottom > bodyBottom {
+		t.Fatalf("底部声明结束于 %v，超出内容区底边 %v", footerBottom, bodyBottom)
+	}
+	creditY := aboutCreditY(shellBodyY)
+	if creditY+aboutCreditHeight != bodyBottom {
+		t.Fatalf("助力说明未贴合内容区底边：credit=%v bodyBottom=%v", creditY+aboutCreditHeight, bodyBottom)
+	}
+	if footerBottom > creditY {
+		t.Fatalf("底部声明结束于 %v，压到右下角助力说明顶部 %v", footerBottom, creditY)
 	}
 	if top := footer - 7; top < links+aboutLinkH {
 		t.Fatalf("footer rule at %v overlaps the link card ending at %v", top, links+aboutLinkH)
@@ -53,6 +58,26 @@ func TestAboutLayoutFitsBody(t *testing.T) {
 	fieldBottom := fieldTop + aboutKVStep + 20
 	if fieldBottom > c1+aboutCardH {
 		t.Fatalf("last field row ends at %v, card ends at %v", fieldBottom, c1+aboutCardH)
+	}
+}
+
+// TestAboutCopyWithCredit 固定本次界面文字原样，防止后续统一改写时遗漏
+// 其中的 AI 环境、自愿者端点、现有能力和右下角助力说明。
+func TestAboutCopyWithCredit(t *testing.T) {
+	if aboutSubtitle != "本程序开源许可·核心引擎哈希值校验" {
+		t.Fatalf("关于页副标题错误：%q", aboutSubtitle)
+	}
+	if aboutFreeLine != "本程序开源免费，可前往发布主页下载。程序仅供学习人工智能系统使用，遵守所在地法律法规" {
+		t.Fatalf("底部开源说明错误：%q", aboutFreeLine)
+	}
+	if aboutPrivacyLine1 != "本程序只在你的设备上配置一条适配AI环境的私有隧道，" ||
+		aboutPrivacyLine2 != "不提供、不代理任何服务器资源，部分出口落地地区存在自愿者提供的端点服务，" ||
+		aboutPrivacyLine3 != "注意保护个人隐私。" ||
+		aboutPrivacyLine4 != "程序按《现有能力》提供，不对可用性、带宽、速度、适用性做任何承诺。酌情使用！" {
+		t.Fatal("底部隐私与能力声明与需求不一致")
+	}
+	if aboutCreditLine != "本版软件由开源大模型DeepSeek、闭源大模型ChatGPT的代理CodeX和开源软件cc-switch助力" {
+		t.Fatalf("右下角助力说明错误：%q", aboutCreditLine)
 	}
 }
 
