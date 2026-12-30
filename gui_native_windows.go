@@ -160,6 +160,9 @@ type natModel struct {
 	localCity string
 
 	logs []natLog // newest last; capped by addLog
+	// 资源文件在本轮启动发生修复或被合法自定义时，等到首次进入日志页再追加告警，
+	// 使告警出现在当前可见的最新行，而不是被后续连接日志顶到最上方。
+	runtimeWarningPending bool
 
 	coreInstalled bool
 	coreSize      int64
@@ -447,6 +450,8 @@ func (u *natUI) addSpot(id string, r walk.Rectangle, enabled bool) {
 
 func runNativeGUI(ctx context.Context, _ options) error {
 	redirectLogs()
+	// 日志已重定向到 xehn.log 后再加载资源，首次生成、修复和损坏备份才能真正留下排错记录。
+	logRuntimeResourcesReport()
 	// Restore a device identity left behind in a previous version's folder
 	// before anything reads it. Logging the source matters: a user who "never
 	// registered on this copy" needs to see that the account was carried over,
@@ -542,6 +547,9 @@ func runNativeGUI(ctx context.Context, _ options) error {
 
 	u.applyTheme()
 	u.applyLang()
+	// 资源文件在窗口模型创建前已完成校验。先记下是否需要告警，首次进入日志页时
+	// 追加到最新行，避免启动首行被后续大量连接日志挤出当前可视区域。
+	u.m.runtimeWarningPending = runtimeResourcesNeedModificationWarning()
 
 	// Hierarchy comes from size and colour; bold is reserved for values and
 	// titles. Nav and body text stay regular so small windows never look chunky.
@@ -611,6 +619,7 @@ func runNativeGUI(ctx context.Context, _ options) error {
 	go u.shareLoop()
 	go u.spinLoop()
 	go u.guardLogLoop()
+	go u.runtimeResourcesWatchLoop()
 	go u.probeCore()          // stats the core, asks it which protocols it can parse
 	go u.probePsiphon()       // 预检 sidecar、官方配置与 Windows 代码完整性策略
 	go u.startGeoAutoUpdate() // periodic ruleset refresh, silent unless it changes
@@ -2458,6 +2467,15 @@ func (u *natUI) addLog(text string, err bool) {
 // addLogFull appends one line to the log panel.
 func (u *natUI) addLogFull(text string, lv int, core bool) {
 	u.appendLog(text, lv, core, false)
+}
+
+// addRuntimeResourceModificationWarning 在资源文件被修复或采用合法自定义值时写入告警。
+// 独立成可注入布尔值的函数，便于离线测试验证首次创建和稳定默认文件不刷告警。
+func (u *natUI) addRuntimeResourceModificationWarning(needed bool) {
+	if !needed {
+		return
+	}
+	u.addLogFull(tr("请勿随意变更文件，会影响软件性能和使用。"), 1, false)
 }
 
 // addLogStage records a line produced by the connection pipeline itself. Those
