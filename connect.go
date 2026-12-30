@@ -948,7 +948,7 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 	// The relay pool: cached list first, live fetch otherwise. VPN Gate is often
 	// blocked from this network directly, so the fetch can ride the base scan's
 	// netstack (fetchVPNGateViaWARP) before any session exists.
-	nodes, err := vpnGateNodesForMode(ctx, results, run, opts.scanNow, opts.openvpnAllowUDP)
+	nodes, err := vpnGateNodesForMode(ctx, results, run, opts.scanNow, opts.openvpnAllowUDP, &opts)
 	if err != nil {
 		return fmt.Errorf("获取 VPN Gate 节点失败: %w", err)
 	}
