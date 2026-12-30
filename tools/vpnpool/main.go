@@ -2,7 +2,7 @@
 //
 // What this is: one same-run snapshot merged from independent network egress
 // views. update-vpnpool 在同一 Ubuntu runner 先直连抓一份，再经临时 WARP
-// 代理抓第二份，按 IP+协议+端口去重后只发布最终 nodes.json。
+// 代理抓第二份，按 IP+协议+端口去重后只发布最终 nodes.json。 
 //
 // What this is NOT: an accumulation across runs. VPN Gate returns a subset
 // that depends on the requester's source address; desktop XEHN already unions
