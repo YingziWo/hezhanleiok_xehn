@@ -424,7 +424,7 @@ func (u *natUI) pageSubtitle() string {
 	case pageSettings:
 		return "连接与接管 · 分流规则 · 出口与启动"
 	case pageAbout:
-		return "本程序 · 开源许可 · 客户端更新 · 内核"
+		return aboutSubtitle
 	case pageLogs:
 		return "运行日志 · 连接记录 · 调试信息"
 	default:
