@@ -79,16 +79,6 @@ func freshTunDeviceName() string {
 }
 
 const (
-	// connectMaxAttempts caps how many cached endpoints one connect tries in
-	// best-first order before falling back to a fresh scan. Five, because on
-	// DPI-torn networks the vanilla-WG pool loses endpoints to mid-stream
-	// teardown faster than the scan retires them.
-	connectMaxAttempts = 5
-	// connectEarlyStop is how many durable endpoints the connect-path scan
-	// verifies before it stops: enough for the ranking to pick a good one,
-	// without paying a full handshake for every candidate the user is not
-	// waiting on.
-	connectEarlyStop = 4
 	// psiphonTunnelWait bounds how long a Psiphon sidecar gets to reach a
 	// server through a given underlay. 75s was measured on filtered networks
 	// but with 5 serial candidates it turned a dead underlay into a
@@ -105,10 +95,6 @@ const (
 	// inside this window, so a real dead endpoint still costs seconds, not a
 	// whole Psiphon wait.
 	underlayProbeTimeout = 15 * time.Second
-	// verifyRetryDelay spaces the two tunnel probes: the first request races
-	// the WG handshake (whose trigger packet is dropped), so one retry absorbs
-	// a healthy-but-slow endpoint.
-	verifyRetryDelay = 2 * time.Second
 	// openvpnMaxAttempts caps base-endpoint × relay combinations in one connect.
 	// A VPN Gate relay that cannot handshake is common; the candidates arrive
 	// already ordered (residential block first, then the datacenter fleet), so
@@ -158,39 +144,23 @@ const (
 	// class was passing while delivering ~14 KB/s.
 	openvpnMinBps       = 150 * 1024
 	openvpnSpeedRetries = 2
-	// warpMinBps is the downlink floor for a plain WARP/MASQUE session. The
-	// picker ranks cached endpoints by ping only, so a handshake that passes
-	// at a few tens of KB/s would otherwise be reported as "connected".
-	// Below this the connect loop rotates to the next endpoint at most once.
-	warpMinBps       = 256 * 1024
-	warpSpeedRetries = 2
-	// The verification transfer is only a request cap, so TCP slow start no
-	// longer decides the reading — sampleSteady drops it. Re-measure once with
-	// a fresh transfer before declaring the endpoint unusable: one bad draw
-	// should not rotate a working endpoint.
-	warpConfirmBytes   = connectCapBytes
-	warpConfirmTimeout = 15 * time.Second
-	// masqueColdProbeTimeout raises the per-source ceiling for the FIRST
-	// data-plane probe of a MASQUE session. Unlike WireGuard, whose handshake
-	// happens during WaitReady, mihomo dials CONNECT-IP lazily on the first
-	// request through the outbound, and that exchange is what the probe then
-	// races. Measured on this line against 162.159.198.1/2 (LAX, 279-333ms):
-	// first request 2.58-4.13s on a good run and 7.18s on a bad one, second
-	// request 0.71-3.04s. probeTimeout is 5s, so a cold but perfectly healthy
-	// endpoint times out — and cancelling that request aborts the very dial it
-	// was waiting for, so the 2s retry restarts the exchange from zero and
-	// times out again. That is how four working MASQUE candidates produced
-	// three "数据面验证失败" lines and a 90-second connect instead of one
-	// 5-second one. 9s clears the worst healthy draw measured (7.18s) without
-	// paying 12s per dead candidate.
+)
+
+var (
+	// WARP/MASQUE 连接预算与 TUN 就绪参数由 runtime-resources.json 的
+	// tunables.warp 覆盖；这里的初值就是无资源文件时的可信默认值。
+	connectMaxAttempts       = 5
+	connectEarlyStop         = 4
+	verifyRetryDelay         = 2 * time.Second
+	warpMinBps         int64 = 256 * 1024
+	warpSpeedRetries         = 2
+	warpConfirmBytes         = connectCapBytes
+	warpConfirmTimeout       = 15 * time.Second
+	// MASQUE 的 CONNECT-IP 是首次请求才懒建链；单源上限要给冷握手留足时间，
+	// 总预算还必须能容纳一次慢源和下一次确认，不能小于单源上限。
 	masqueColdProbeTimeout = 9 * time.Second
-	// masqueColdProbeBudget is the whole-probe counterpart: it must leave room
-	// for one slow source plus a second opinion, or the per-source ceiling just
-	// gets clipped by the budget and changes nothing.
-	masqueColdProbeBudget = 12 * time.Second
-	// tunAdapterReadyWait 要覆盖 mihomo/Wintun 在旧适配器尚未释放时的内部
-	// 重试窗口。现场日志中冲突约 15 秒后自行恢复；20 秒留出创建默认路由
-	// 与接口进入 Up 状态的余量。核心 REST 就绪不等于宿主机 TUN 已可用。
+	masqueColdProbeBudget  = 12 * time.Second
+	// Wintun 旧适配器释放时现场约15秒恢复；等待须覆盖该窗口并留出默认路由就绪余量。
 	tunAdapterReadyWait = 20 * time.Second
 	tunAdapterPoll      = 250 * time.Millisecond
 )
