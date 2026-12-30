@@ -54,9 +54,11 @@
   · core\psiphon.exe 与 core\client.config 必须成对存在。
   · Psiphon 是独立进程，经本机 SOCKS 成为最终出口。
   · 当前上游官方 Windows 二进制未签名。正式工作流从固定 v2.0.44 源码
-    在独立模块构建 amd64 sidecar；仍需发布方证书签名才能消除智能应用
-    控制/WDAC 的拦截风险。
-  · 启动时会预检程序、官方配置和 Windows 策略，失败原因显示在设置页。
+    在独立模块构建 amd64 sidecar；若发布方提供受信任证书，打包脚本会同时签名
+    主程序与 sidecar。未提供证书时仍为 NotSigned，智能应用控制/WDAC
+    可能拦截未签名映像。
+  · 启动时只读预检程序文件、官方配置、PE 证书表和 Windows
+    策略状态，不创建或终止进程；失败原因显示在设置页。
   · 测试目录中的 core\psiphon-xehn.exe 优先于原装 core\psiphon.exe。
 
 【VPN Gate / OpenVPN】
@@ -64,10 +66,19 @@
   · VPN Gate 由志愿者提供公共节点，不提供商业 VPN 的隐私或质量承诺。
   · 首页使用 VPN Gate 时会显示橙色公共中继隐私提示。
   · 默认只显示、测速和使用 TCP 中继。
-  · 当前 mihomo 上游存在 OpenVPN UDP 路径，但本项目尚未重新完成真实
-    网络 UDP 握手验收，所以节点选择器默认关闭 UDP 实验。
-  · 点击选择器中的“UDP实验:关/开”后才会显示并允许 UDP 固定节点；
-    UDP 自动排序仍在 TCP 后。CLI 对应 --openvpn-allow-udp，默认关闭。
+  · 现场已确认 WireGuard/AWG/MASQUE H3 可经 UDP OpenVPN 中继出网。
+    节点选择器提供正式的“UDP模式:关/开”，默认关闭；打开时剔除 TCP，
+    把 UDP 节点写入专用文件 vpngate-udp-nodes.json，刷新、测速、连接和
+    修复都只使用该 UDP 池。固定 UDP 节点只作为首选，失败后自动轮换
+    其他 UDP 节点。CLI 对应 --openvpn-udp-only，旧 --openvpn-allow-udp
+    为同义别名。MASQUE H2 尚无成功样本，公共 UDP 节点仍可能单独超时。
+  · “节点排序”与 UDP 池联动：UDP 模式开启且速度优先开启时，首次建立
+    或刷新 UDP 池会先做真实 OpenVPN 握手/下载测速，再把排序结果写入
+    vpngate-udp-nodes.json；关闭节点排序时直接保存上游快照而不自动测速。
+    自动排序刷新未完成时提示等待后再连接，避免重复测速或旧快照覆盖
+    新结果；正在连接或切换期间也不启动 VPN Gate 刷新。
+    超时只标“未确认”，资源不删除，也不写入连接失败记忆。测速采用 HTTP
+    入站、UDP OpenVPN 出站，证明隧道有效，不等同于原生 SOCKS5 UDP 测试。
   · 当前不支持导入自有 .ovpn。
 
 【TUN 与 DNS 守护】
@@ -119,8 +130,10 @@
   A：这些策略已在当前构建中内部固定，避免与健康守护和 DNS 防泄漏冲突。
 
   Q：为什么 UDP 节点默认看不到？
-  A：UDP over OpenVPN 当前列为实验路径，默认只使用 TCP；需要测试时在节点
-     选择器显式打开“UDP实验”。是否稳定取决于核心版本与当前网络。
+  A：UDP over OpenVPN 已现场实测可用，但正式“UDP模式”默认关闭，只使用
+     TCP；需要时在节点选择器显式打开。该模式使用独立 UDP 节点池，打开时剔除
+     TCP，刷新和连接都只保留 UDP；固定节点失败会自动轮换其他 UDP。具体公共
+     节点仍可能下线、端口受限或握手超时。
 
   Q：为什么 +Psiphon 开关被禁用？
   A：见设置页副标题。可能是缺少 core\psiphon.exe/client.config，或 Windows
