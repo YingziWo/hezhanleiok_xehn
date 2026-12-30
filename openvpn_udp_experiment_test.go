@@ -37,6 +37,9 @@ func TestOpenVPNUDPOnlyPickerAndDedicatedPool(t *testing.T) {
 	saveVPNGateCache([]vpnGateNode{tcp, udp})
 	m := newNatModel()
 	m.proto = protoAWG
+	// 本用例只验证“筛选并写专用文件”；关闭速度排序，避免触发新的后台自动测速刷新。
+	// 自动测速与开关联动另由 vpngate_udp_rank_test.go 的纯逻辑用例覆盖。
+	m.set.EndpointRank = rankPing
 	m.vpnNodes = []vpnGateNode{tcp, udp}
 	m.vpnCountries = vpnGateCountries(m.vpnNodes)
 	u := &natUI{m: m}
