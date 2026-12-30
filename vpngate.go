@@ -26,9 +26,7 @@ import (
 // same public API the Android client uses; a profile carries everything mihomo
 // needs inline (CA, client cert and key), so there is no sidecar and no external
 // OpenVPN binary.
-const (
-	vpnGateAPIURL    = "https://www.vpngate.net/api/iphone/"
-	vpnGateHost      = "www.vpngate.net"
+var (
 	vpnGateCacheName = "vpngate-nodes-v2.json"
 	// vpnGateUDOCacheName 是正式“仅 UDP”模式专用快照。它与混合池完全分离，
 	// 写入前和读取后都过滤传输类型，保证文件内不会因手工编辑或旧内容混入
@@ -93,10 +91,6 @@ const (
 	// a UDP node keeps the API's self-reported ping.
 	vpnGateProbeJobs    = 8
 	vpnGateProbeTimeout = 3 * time.Second
-	// ipAPIEndpoint is the batch enrichment endpoint the phone client uses. One
-	// request covers 100 IPs and returns the ISP/AS/hosting flags that the node
-	// classification is built from.
-	ipAPIEndpoint = "http://ip-api.com/batch?fields=status,countryCode,isp,org,as,mobile,proxy,hosting,query"
 	// vpnGateFailTTL is how long a relay that just failed is kept out of the
 	// candidate list. Ten minutes is the phone client's window: long enough that
 	// a manual retry does not walk straight back into the same dead node, short
@@ -113,6 +107,18 @@ const (
 	// not outlive the cache it was measured against.
 	vpnGateSpeedTTL  = 6 * time.Hour
 	vpnGateSpeedName = "vpngate-speeds.json"
+)
+
+var (
+	// VPN Gate API 及其 WARP netstack 直写请求所需的派生字段；启动加载资源快照后
+	// 由 applyRuntimeSourceResources 一次性更新。
+	vpnGateAPIURL        = defaultRuntimeSourceResources().VPNGateAPIURL
+	vpnGateHost          = "www.vpngate.net"
+	vpnGateAPIPort       = 443
+	vpnGateAPIHostHeader = "www.vpngate.net"
+	vpnGateAPIRequestURI = "/api/iphone/"
+	// ipAPIEndpoint 是批量 POST 入口，默认保留 ip-api 当前 HTTP 兼容项。
+	ipAPIEndpoint = defaultRuntimeSourceResources().IPAPIBatchURL
 )
 
 // vpnGateNode is one VPN Gate relay with its decoded OpenVPN profile.
@@ -429,7 +435,7 @@ func enrichVPNGateClasses(ctx context.Context, client *http.Client, nodes []vpnG
 // It is keyless and returns the connection's ISP/Org/ASN, so the same
 // datacenter heuristics can be applied from a different data provider than
 // ip-api.com.
-const ipWhoEndpoint = "https://ipwho.is/"
+var ipWhoEndpoint = defaultRuntimeSourceResources().IPWhoBaseURL
 
 type ipWhoResult struct {
 	Success    bool `json:"success"`
@@ -476,7 +482,7 @@ func crossCheckClasses(ctx context.Context, client *http.Client, nodes []vpnGate
 				return
 			}
 			defer func() { <-sem }()
-			req, err := http.NewRequestWithContext(checkCtx, http.MethodGet, ipWhoEndpoint+ip, nil)
+			req, err := http.NewRequestWithContext(checkCtx, http.MethodGet, strings.TrimRight(ipWhoEndpoint, "/")+"/"+ip, nil)
 			if err != nil {
 				return
 			}
@@ -1170,9 +1176,9 @@ func orderVPNGateEndpoints(results []cachedEndpoint, prefer string) []cachedEndp
 	return ordered
 }
 
-// fetchVPNGateOverStack performs one HTTPS round-trip through the tunnel's
-// gVisor stack. The URL is fixed, so the request is written directly instead of
-// plumbing a netstack dialer through net/http.
+// fetchVPNGateOverStack 通过隧道的 gVisor 栈发一次 HTTPS 请求。
+// 目标主机、端口、Host 头和请求路径都来自启动时的资源快照；这里直接写请求，
+// 避免为单次 API 获取给整个 net/http 栈接入自定义 netstack dialer。
 func fetchVPNGateOverStack(ctx context.Context, t tunnel) ([]byte, error) {
 	stack := t.stack()
 	if stack == nil || stack.tnet == nil {
@@ -1180,7 +1186,7 @@ func fetchVPNGateOverStack(ctx context.Context, t tunnel) ([]byte, error) {
 	}
 	dctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	conn, err := stack.tnet.DialContext(dctx, "tcp", net.JoinHostPort(vpnGateHost, "443"))
+	conn, err := stack.tnet.DialContext(dctx, "tcp", net.JoinHostPort(vpnGateHost, strconv.Itoa(vpnGateAPIPort)))
 	if err != nil {
 		return nil, err
 	}
@@ -1190,7 +1196,7 @@ func fetchVPNGateOverStack(ctx context.Context, t tunnel) ([]byte, error) {
 	if ok {
 		_ = tlsConn.SetDeadline(deadline)
 	}
-	req := "GET /api/iphone/ HTTP/1.1\r\nHost: " + vpnGateHost +
+	req := "GET " + vpnGateAPIRequestURI + " HTTP/1.1\r\nHost: " + vpnGateAPIHostHeader +
 		"\r\nUser-Agent: xehn/" + shortVersion() +
 		"\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
 	if _, err := io.WriteString(tlsConn, req); err != nil {
