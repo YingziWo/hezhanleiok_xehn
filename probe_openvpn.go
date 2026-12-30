@@ -99,7 +99,7 @@ type ProbeConfig struct {
 	AllowUDPExperimental bool
 }
 
-const (
+var (
 	// 默认独立端口，刻意远离线上的 7890 / 9090；并发 slot 在此基础上 +slot。
 	defaultProbeMixedPort = 47890
 	defaultProbeAPIPort   = 49090
@@ -123,7 +123,7 @@ const (
 	//
 	// 现在它连「失败」都不再产生：低于下限只意味着速率测不出来，握手已经
 	// 证明节点可用（见 ProbeOutcome.HandshakeOnly）。
-	probeMinSampleBytes = 8 << 10
+	probeMinSampleBytes int64 = 8 << 10
 	// probeDownloadWindow is how long one relay's downlink is measured. Time
 	// based, not byte based: a byte-count sample small enough to fit a slow relay
 	// finishes inside TCP slow start and reports a burst as the sustained rate.
@@ -145,7 +145,12 @@ const (
 	// arrive. The budget is scaled to the list (see RunOpenVPNProbe) so that it
 	// can never decide a node's verdict; this is the "don't download a gigabyte"
 	// backstop, not a ranking input.
-	probeTotalBytesCeiling = 96 << 20
+	probeTotalBytesCeiling int64 = 96 << 20
+	// DefaultProbeConfig 使用的独立默认副本；由 tunables.openvpn_probe 统一覆盖。
+	probeBytesPerNodeDefault         = 512 << 10
+	probeTotalBytesDefault     int64 = 16 << 20
+	probePerNodeTimeoutDefault       = 36 * time.Second
+	probeConcurrencyDefault          = 10
 )
 
 // errProbeBudget 表示全局下载预算耗尽、该节点跳过下载（并非节点本身故障）。
@@ -187,16 +192,16 @@ func DefaultProbeConfig() ProbeConfig {
 		// warmup — and still caps a full 96-node sweep at 48 MB, well under the
 		// 96 MB ceiling (184 nodes = 92 MB, so the cap can never decide a
 		// verdict: see the budget note in RunOpenVPNProbe).
-		BytesPerNode: 512 << 10,
-		TotalBytes:   16 << 20,
+		BytesPerNode: probeBytesPerNodeDefault,
+		TotalBytes:   probeTotalBytesDefault,
 		// 36s = 核心启动 2–5s + 20s 握手（probeHandshakeAttempt，一次 delay
 		// 调用吃满）+ 6s 下载采样 + 余量。32s 太紧：核心启动慢一点就把握手
 		// 窗口挤到 15s 以下，20–28s 的家宽中继又被判死——等于换个地方误杀。
-		PerNodeTimeout: 36 * time.Second,
+		PerNodeTimeout: probePerNodeTimeoutDefault,
 		// 10：订阅模式下每个探针内核都经同一个前置节点拨号，14 路并发会把前置
 		// 节点打到限流，后面批次失败与中继质量无关。10 路 ≈ 260 MB 常驻，仍在
 		// 预算内；握手不再空转 30s 后，96 个节点约 10 轮、4 分钟内跑完。
-		Concurrency: 10,
+		Concurrency: probeConcurrencyDefault,
 		MixedPort:   defaultProbeMixedPort,
 		APIPort:     defaultProbeAPIPort,
 	}
