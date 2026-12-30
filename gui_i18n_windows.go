@@ -534,6 +534,7 @@ var enStrings = map[string]string{
 	"Psiphon 运行条件仍在检测，请稍候再连接":          "Psiphon runtime checks are still running; wait before connecting",
 	"VPN Gate 节点正在刷新，请完成后再切换 UDP 模式":   "VPN Gate nodes are refreshing; wait before switching UDP mode",
 	"VPN Gate 节点正在刷新并自动测速，请完成后再连接":     "VPN Gate nodes are refreshing and speed-testing; wait before connecting",
+	"请勿随意变更文件，会影响软件性能和使用。":             "Do not modify this file casually; it can affect performance and usability.",
 	"正在连接或切换协议，请完成后再刷新 VPN Gate 节点":    "Connecting or switching protocols; wait before refreshing VPN Gate nodes",
 	"仅 IPv6 下不可用：Psiphon 服务器经 IPv4 出网": "Unavailable with IPv6 only: Psiphon servers use IPv4",
 	"仅 IPv6 下不可用：VPN Gate 中继只有 IPv4":   "Unavailable with IPv6 only: VPN Gate relays are IPv4 only",
