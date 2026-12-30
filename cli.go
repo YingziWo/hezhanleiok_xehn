@@ -269,6 +269,9 @@ func main() {
 		rootUsage(os.Stderr)
 		os.Exit(2)
 	}
+	// 普通 CLI 命令在读取 flags、检查更新或访问上游之前先形成只读资源快照。
+	// version 等不需要网络源的命令也会执行初始化，但稳定文件不会产生额外输出。
+	logRuntimeResourcesReport()
 
 	var opts options
 	fs := flag.NewFlagSet(cmd.name, flag.ExitOnError)
