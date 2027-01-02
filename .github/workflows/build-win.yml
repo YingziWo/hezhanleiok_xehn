@@ -28,7 +28,7 @@ jobs:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
         # 1. 安装固定版本资源工具（嵌入图标、manifest 与版本信息）
-        go install github.com/josephspurrier/goversioninfo/cmd/goversioninfo@v1.7.
+        go install github.com/josephspurrier/goversioninfo/cmd/goversioninfo@v1.7.0
 
         # 2. 下载 mihomo 核心及国内分流规则库
         New-Item -ItemType Directory -Force -Path core | Out-Null
