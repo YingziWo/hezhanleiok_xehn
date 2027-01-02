@@ -38,13 +38,16 @@ import (
 const (
 	maxSubscriptionBytes = 4 << 20 // 订阅输入上限 4MB
 	maxFetchBytes        = 2 << 20 // 远端 body 上限 2MB
-	// A public subconverter has to fetch the source subscription AND often a
-	// remote config (e.g. raw.githubusercontent.com) before it can answer.
-	// 15s was too tight and 502s from those backends are frequently transient,
-	// so allow a longer single attempt and a couple of retries.
+)
+
+var (
+	// 订阅拉取单次超时、总预算、最大尝试次数与重试间隔由 tunables.subscription
+	// 覆盖。公共 subconverter 常因上游慢而返回瞬时502，因此默认单次20秒、
+	// 总50秒、最多3次；响应体上限、SSRF防护和折叠重定向校验仍留在受控代码。
 	defaultFetchTimeout      = 20 * time.Second
 	subscriptionTotalTimeout = 50 * time.Second
 	subscriptionMaxAttempts  = 3
+	subscriptionRetryDelay   = 700 * time.Millisecond
 )
 
 // ProxySpec 是单个代理节点：Name/Type 单独成字段，其余配置全部落在 Fields。
@@ -799,7 +802,7 @@ func FetchSubscription(ctx context.Context, rawURL string, timeout time.Duration
 			select {
 			case <-ctx.Done():
 				return nil, fmt.Errorf("fetch subscription: %w", ctx.Err())
-			case <-time.After(time.Duration(attempt) * 700 * time.Millisecond):
+			case <-time.After(time.Duration(attempt) * subscriptionRetryDelay):
 			}
 		}
 		body, retry, err := fetchSubscriptionOnce(ctx, client, rawURL, timeout)
