@@ -101,6 +101,8 @@ func famName(v6 bool) string {
 var (
 	scanV6Once sync.Once
 	scanV6Val  bool
+	// IPv6 出口可达性探测使用的 WARP 种子由 network.ipv6_scan_seed 覆盖。
+	ipv6ScanSeed = "[2606:4700:d0::a29f:c001]:2408"
 )
 
 func scanFamilyV6() bool {
@@ -122,11 +124,11 @@ func scanFamilyV6() bool {
 // endpoint, so a probe only fails when IPv6 genuinely has no route.
 func v6EgressReachable(timeout time.Duration) bool {
 	for _, target := range []string{
-		"[2400:3200::1]:53",              // AliDNS v6, reachable from CN
-		"[2402:4e00::]:53",               // DNSPod v6, reachable from CN
-		"[2001:4860:4860::8888]:53",      // Google DNS v6
-		"[2606:4700:4700::1111]:443",     // Cloudflare v6 anycast
-		"[2606:4700:d0::a29f:c001]:2408", // WARP endpoint
+		"[2400:3200::1]:53",          // AliDNS v6, reachable from CN
+		"[2402:4e00::]:53",           // DNSPod v6, reachable from CN
+		"[2001:4860:4860::8888]:53",  // Google DNS v6
+		"[2606:4700:4700::1111]:443", // Cloudflare v6 anycast
+		ipv6ScanSeed,                 // WARP endpoint
 	} {
 		c, err := net.DialTimeout("tcp", target, timeout)
 		if err == nil {
