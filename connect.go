@@ -78,75 +78,51 @@ func freshTunDeviceName() string {
 	return fmt.Sprintf("XEHN-%x", uint32(time.Now().UnixNano()))
 }
 
-const (
-	// psiphonTunnelWait bounds how long a Psiphon sidecar gets to reach a
-	// server through a given underlay. 75s was measured on filtered networks
-	// but with 5 serial candidates it turned a dead underlay into a
-	// multi-minute connect; a healthy underlay is established in well under
-	// 30s, and the health guard still repairs a genuinely slow one later.
-	psiphonTunnelWait = 30 * time.Second
-	// psiphonSocksWait: the local SOCKS listener binds in under a second. 60s
-	// only made a dead sidecar look alive for a whole minute.
-	psiphonSocksWait = 12 * time.Second
-	// underlayProbeTimeout: how long the Psiphon underlay gets to prove itself.
-	// The first SOCKS dial also triggers the AWG/WG handshake, and a cold
-	// tunnel can take several seconds; a single 5s attempt treated a healthy
-	// but cold endpoint as dead and rotated through all five. The probe retries
-	// inside this window, so a real dead endpoint still costs seconds, not a
-	// whole Psiphon wait.
+var (
+	// 控制器 /delay 预热、GUI 延迟显示与 mihomo url-test 共用的探测目标
+	// 由运行时 sources.core_latency_probe_url 覆盖；默认沿用明文 gstatic。
+	coreLatencyProbeURL = "http://www.gstatic.com/generate_204"
+
+	// Psiphon 连接预算由 runtime-resources.json 的 tunables.psiphon 覆盖。
+	// 无资源文件时这些初值保持既有行为；连接和健康修复都读取同一启动快照。
+	//
+	// 底座先通过专用 SOCKS 证明能转发后，才启动侧车；冷底座握手可能需要数秒，
+	// 15秒窗口吸收重试，又不会让坏底座耗尽完整隧道等待。
 	underlayProbeTimeout = 15 * time.Second
-	// openvpnMaxAttempts caps base-endpoint × relay combinations in one connect.
-	// A VPN Gate relay that cannot handshake is common; the candidates arrive
-	// already ordered (residential block first, then the datacenter fleet), so
-	// four attempts give the failover chain room without turning one connect
-	// into a multi-minute walk through dead nodes. It was six, which at 32s a
-	// relay is the 3-minute connect users reported.
+	// 侧车本地监听通常不足1秒，12秒足以区分“侧车没起来”和慢网络。
+	psiphonSocksWait = 12 * time.Second
+	// 等待真实隧道通知默认30秒：健康底座常在30秒内建立，早期75秒上限
+	// 会让多个串行候选把一次失败连接拖到数分钟。
+	psiphonTunnelWait = 30 * time.Second
+	// 最终出口速度使用与通用稳态测速相同的24 MiB请求上限，默认10秒；
+	// 低于150 KiB/s时只尝试重启侧车换服务器1次，慢但可用不会被误报失败。
+	psiphonSpeedProbeBytes         = connectCapBytes
+	psiphonSpeedProbeTimeout       = 10 * time.Second
+	psiphonMinBps            int64 = 150 * 1024
+	psiphonSpeedRetries            = 1
+
+	// OpenVPN 主连接预算由 runtime-resources.json 的 tunables.openvpn 覆盖。
+	// 这里的初值是无资源文件时的可信默认，启动后只读一次快照，运行中不热改。
+	//
+	// 组合默认只试4次：早期6次在32秒窗口下会把一次连接拖到约3分钟。
 	openvpnMaxAttempts = 4
-	// openvpnWarmupWindow is how long one relay gets to complete its OpenVPN
-	// handshake. mihomo detaches the handshake from the inbound dial (see
-	// openvpnHandshakeTimeout), so the outbound itself is the thing being
-	// waited on; the window follows that ceiling automatically.
-	openvpnWarmupWindow = time.Duration(openvpnHandshakeTimeout+2) * time.Second
-	// openvpnProvenWarmupWindow is the window used once the path is known to
-	// work — some candidate in this run either completed a handshake or was
-	// rejected by the relay (AUTH_FAILED), which proves the carrier reaches the
-	// relay's TLS layer and the relay itself answers.
-	//
-	// Measured 2026-12-10: successful handshakes took 2-5s and AUTH_FAILED came
-	// back in 3-4s, while two silent relays burned 31s and 32s each — 64 of an
-	// 84-second connect. After one relay has answered, a second one that says
-	// nothing for 14 seconds is dead, not slow, and waiting 32 more seconds per
-	// candidate only makes a failed relay look like a slow connect.
+	// 出站握手上限默认30秒：真实公网中继常需20～28秒，20秒会误杀可用节点。
+	openvpnHandshakeTimeout = 30
+	// 完整窗口＝握手超时＋2秒宽限；单次控制器预热上限等于握手超时。
+	// 两个派生值不单独开放，避免用户改基础字段后几个窗口互相矛盾。
+	openvpnWarmupWindow       = 32 * time.Second
+	openvpnWarmupProbeTimeout = 30 * time.Second
+	// 一旦本轮路径已被真实握手证明，后续沉默中继用14秒短窗口快速轮换；
+	// 最后兜底仍恢复完整窗口，不能把“已证明路径”的短窗口继承给兜底。
 	openvpnProvenWarmupWindow = 14 * time.Second
-	// openvpnWarmupProbeTimeout bounds ONE /proxies/delay call. It is the whole
-	// handshake budget, not a per-request slice: the delay endpoint runs the
-	// outbound's own dial, so giving it the full ceiling is what lets a relay
-	// that needs 20-28s actually finish. The old code capped each request at 12s
-	// through an inbound that had already given up at 5s, so nothing could link.
-	openvpnWarmupProbeTimeout = time.Duration(openvpnHandshakeTimeout) * time.Second
-	// openvpnSpeedProbeBytes / openvpnSpeedProbeTimeout bound the verification
-	// transfer for an OpenVPN exit. The byte figure is a request cap now, not a
-	// target: the read ends on the steady-state window, so the same transfer
-	// both proves the relay carries traffic and measures it under the caliber
-	// every other speed number in this program uses.
-	//
-	// It used to be 256 KiB "larger than the generic gate", on the theory that
-	// more bytes beat slow start. It does not — 256 KiB is 20ms at 100 Mbit/s.
-	// A public VPNGate relay needs a long TLS/HTTP first byte, which is why the
-	// timeout stays generous; sampleSteady starts its warmup clock at the first
-	// byte, so waiting for headers costs time but never fakes a slow reading.
+	// 验证下载只作请求上限，稳态采样会提前结束；默认24 MiB与通用测速口径一致。
 	openvpnSpeedProbeBytes   = connectCapBytes
 	openvpnSpeedProbeTimeout = 20 * time.Second
-	// openvpnMinBps is the usable-speed floor. Relays below it make every page
-	// crawl; the connect loop rotates past up to openvpnSpeedRetries of them,
-	// then keeps the next working relay anyway because slow beats nothing.
-	// The floor sits far above the generic gate's ~11 KB/s, which this relay
-	// class was passing while delivering ~14 KB/s.
-	openvpnMinBps       = 150 * 1024
-	openvpnSpeedRetries = 2
-)
+	// 低于150 KiB/s视为偏慢但不标死，最多因此换2个中继；有更快候选失败后
+	// 仍会回退复验曾经完整可用的偏慢节点，避免速度和可用性门槛互相误杀。
+	openvpnMinBps       int64 = 150 * 1024
+	openvpnSpeedRetries       = 2
 
-var (
 	// WARP/MASQUE 连接预算与 TUN 就绪参数由 runtime-resources.json 的
 	// tunables.warp 覆盖；这里的初值就是无资源文件时的可信默认值。
 	connectMaxAttempts       = 5
@@ -1297,7 +1273,7 @@ func proxyDelayMS(ctx context.Context, apiPort int, name string, timeout time.Du
 	}
 	q := url.Values{}
 	q.Set("timeout", strconv.FormatInt(timeout.Milliseconds(), 10))
-	q.Set("url", "http://www.gstatic.com/generate_204")
+	q.Set("url", coreLatencyProbeURL)
 	u := fmt.Sprintf("http://127.0.0.1:%d/proxies/%s/delay?%s",
 		apiPort, url.PathEscape(name), q.Encode())
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
