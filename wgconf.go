@@ -465,18 +465,6 @@ const (
 	// selector that lists itself ("loop is detected in ProxyGroup").
 	mihomoOpenVPNName  = "OpenVPN Exit"
 	mihomoOpenVPNGroup = "OPENVPN"
-	// openvpnHandshakeTimeout is the outbound's own ceiling. mihomo detaches it
-	// from the inbound dial timeout, so a slow public relay still completes the
-	// handshake while the first client request has already given up; the
-	// connect flow warms the tunnel with retries inside this window.
-	//
-	// 30s, not 20s: the relays that actually answer are carried through a tunnel
-	// and often need 20-28s to link (measured: 2s direct, 5-8s typical, 20s+ on a
-	// jittery volunteer line). At 20s those were killed mid-handshake and
-	// reported as dead. cfnew (same VPN Gate source, same mihomo outbound) uses
-	// 30. openvpnWarmupWindow follows this value automatically, so the connect
-	// path waits exactly as long as the outbound is willing to try.
-	openvpnHandshakeTimeout = 30
 	// psiphonUnderlayPortGap is the offset of the dedicated SOCKS inbound that
 	// exists only for Psiphon's own dials. Routing that inbound to the base
 	// protocol — instead of relying on process detection — is what makes the
