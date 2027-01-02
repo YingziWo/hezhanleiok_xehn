@@ -168,6 +168,7 @@ type natModel struct {
 	coreSize      int64
 	coreBusy      bool
 	coreVersion   string          // parsed from `mihomo -v` by the capability probe
+	coreIntegrity string          // 本地核心与内嵌或缓存可信基线的离线校验状态
 	capab         map[string]bool // protocol → core can parse its config
 	psiphonProbe  psiphonProbeResult
 
@@ -1383,7 +1384,7 @@ func (u *natUI) statusLoop() {
 			} else {
 				tunnelFails++
 			}
-			if d, err := core.ProxyDelay(st.APIPort, latencyProxyGroup(st), "http://www.gstatic.com/generate_204"); err == nil {
+			if d, err := core.ProxyDelay(st.APIPort, latencyProxyGroup(st), coreLatencyProbeURL); err == nil {
 				lat = d
 			}
 			// The live rate comes from differencing the core's cumulative
@@ -2351,6 +2352,23 @@ func (u *natUI) probeCore() {
 		})
 		return
 	}
+	// 离线文件校验先于能力探测和任何更新检查；无网络不影响安装包内置核心
+	// 的完整性结论。已升级或自备核心哈希不同是“来源未确认”，不是文件损坏。
+	localHash, baselineMatched, integrityErr := verifyBundledCoreFile(bin)
+	integrityLabel := tr(coreIntegrityLabel(localHash, baselineMatched, integrityErr))
+	u.sync(func() {
+		u.m.coreIntegrity = integrityLabel
+		switch {
+		case integrityErr == nil && baselineMatched:
+			u.addLog("内核离线校验通过：SHA-256 与安装包内置基线一致", false)
+		case errors.Is(integrityErr, errCoreBaseline):
+			u.addLog("内核离线校验：当前构建未注入内置 SHA-256 基线，无法确认安装包完整性", true)
+		case integrityErr != nil:
+			u.addLog("内核离线校验失败："+integrityErr.Error(), true)
+		default:
+			u.addLog("内核离线校验：本地 SHA-256="+localHash+"，不同于安装包内置基线；可能是已升级或自备核心，来源未确认", true)
+		}
+	})
 	ver, supported, perr := probeCoreCapabilities(bin, dir)
 	u.sync(func() {
 		u.m.coreVersion = ver
@@ -3992,41 +4010,26 @@ func speedText(bps int64) string {
 	}
 }
 
-// fetchLocalProbe asks a geo endpoint directly (no tunnel) for the machine's
-// public IP and where it sits, so the home tiles have a country to show before
-// the first connect. Sources in order: Cloudflare meta, then ip-api (its plain
-// HTTP endpoint answers where CF's TLS one is unreachable). Each source is
-// tried direct AND through the WinINET system proxy, because on exactly the
-// networks this client exists for direct egress is what is broken — while the
-// user's other tooling already talks through a local proxy.
+// fetchLocalProbe 在尚未连接时直接（或经系统代理）询问公网 IP 与位置，
+// 让首页在首次连接前也能显示国家。候选顺序复用运行时 dataPlaneSources，
+// 再回退到已外置的 ipWho 分类源，不再在 GUI 内维护第二份硬编码地址。
+// 同一解析器兼容 Cloudflare meta/trace、ip-api、ipwho JSON 和纯文本 IP 回显；
+// 不可识别的静态对象只作为下一候选，不会伪造位置。
 func fetchLocalProbe() (ip, cc, city string, err error) {
+	urls := append([]string(nil), dataPlaneSources...)
+	if strings.TrimSpace(ipWhoEndpoint) != "" {
+		urls = append(urls, ipWhoEndpoint)
+	}
 	var lastErr error
-	for _, url := range []string{
-		"https://speed.cloudflare.com/meta",
-		"http://ip-api.com/json/?fields=query,countryCode,country,city&lang=zh-CN",
-	} {
+	for _, source := range urls {
 		for _, client := range localProbeClients() {
-			var r struct {
-				// cloudflare meta
-				ClientIP string `json:"clientIp"`
-				Country  string `json:"country"`
-				City     string `json:"city"`
-				Colo     struct {
-					City string `json:"city"`
-				} `json:"colo"`
-				// ip-api
-				Query       string `json:"query"`
-				CountryCode string `json:"countryCode"`
-			}
-			req, err := http.NewRequest(http.MethodGet, url, nil)
+			req, err := http.NewRequest(http.MethodGet, source, nil)
 			if err != nil {
 				lastErr = err
 				continue
 			}
-			// Same as fetchMeta: /meta answers 403 (or {}) without a Referer,
-			// so the CF source in this idle probe was always dead and the tile
-			// only ever got its country from the ip-api fallback.
-			if strings.HasPrefix(url, "https://speed.cloudflare.com") {
+			// Cloudflare meta 缺少 Referer 会返回 403 或空对象。
+			if strings.HasPrefix(source, "https://speed.cloudflare.com") {
 				req.Header.Set("Referer", metaReferer)
 			}
 			resp, err := client.Do(req)
@@ -4041,25 +4044,66 @@ func fetchLocalProbe() (ip, cc, city string, err error) {
 				lastErr = fmt.Errorf("local probe: HTTP %d", resp.StatusCode)
 				continue
 			}
-			if err := json.Unmarshal(body[:n], &r); err != nil {
-				lastErr = err
+			gotIP, gotCC, gotCity, ok := parseLocalProbeReply(body[:n])
+			if !ok {
+				lastErr = fmt.Errorf("local probe: 无法识别 %s 的响应", source)
 				continue
 			}
-			ip, cc := r.ClientIP, r.Country
-			if ip == "" {
-				ip, cc = r.Query, r.CountryCode
-			}
-			if r.City == "" {
-				r.City = r.Colo.City
-			}
-			if ip == "" {
-				lastErr = fmt.Errorf("local probe: no ip in reply")
-				continue
-			}
-			return strings.TrimSpace(ip), cc, r.City, nil
+			return gotIP, gotCC, gotCity, nil
 		}
 	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("local probe: 没有可用探测源")
+	}
 	return "", "", "", lastErr
+}
+
+// parseLocalProbeReply 把已外置数据面源的多种正常回显收敛为 IP/国家/城市。
+// 它只接受可解析的公网 IP 回显，避免把静态 CDN 对象或错误 JSON 当成位置。
+func parseLocalProbeReply(raw []byte) (ip, cc, city string, ok bool) {
+	text := strings.TrimSpace(string(raw))
+	if strings.Contains(text, "\n") {
+		if got := traceField(text, "ip"); net.ParseIP(got) != nil {
+			return got, traceField(text, "loc"), traceField(text, "colo"), true
+		}
+	}
+	var r struct {
+		ClientIP string `json:"clientIp"`
+		Country  string `json:"country"`
+		City     string `json:"city"`
+		Colo     struct {
+			City string `json:"city"`
+		} `json:"colo"`
+		Query       string `json:"query"`
+		IP          string `json:"ip"`
+		CountryCode string `json:"countryCode"`
+		CountryISO  string `json:"country_code"`
+	}
+	if err := json.Unmarshal(raw, &r); err == nil {
+		gotIP, gotCC := r.ClientIP, r.Country
+		if gotIP == "" {
+			gotIP, gotCC = r.Query, r.CountryCode
+		}
+		if gotIP == "" {
+			gotIP = r.IP
+			if gotCC == "" {
+				gotCC = r.CountryCode
+			}
+			if gotCC == "" {
+				gotCC = r.CountryISO
+			}
+		}
+		if r.City == "" {
+			r.City = r.Colo.City
+		}
+		if net.ParseIP(strings.TrimSpace(gotIP)) != nil {
+			return strings.TrimSpace(gotIP), gotCC, r.City, true
+		}
+	}
+	if net.ParseIP(text) != nil {
+		return text, "", "", true
+	}
+	return "", "", "", false
 }
 
 // localProbeClients is the transport set for the idle-state geo probe: direct
