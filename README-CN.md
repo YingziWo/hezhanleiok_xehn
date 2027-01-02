@@ -64,17 +64,31 @@ XEHN\
 
 `settings.json` 带 `schema_version`，保存采用临时文件 + `Sync` + 原子替换。读取旧结构会记录迁移日志；损坏文件会先备份为 `settings.corrupt-*.bak` 再回退默认值。
 
-`runtime-resources.json` 保存可变上游资源，首次启动时由内嵌可信默认值生成，GUI、CLI 和后台 guard 共用一次初始化得到的只读快照。当前 schema v1 覆盖 VPN Gate 直连 API、VPN Gate pool 镜像、ip-api/ipwho 分类地址、数据面探测源、吞吐主地址与回退源，以及 WARP 主/扩展扫描端口和 MASQUE 端口表。文件缺失或单字段非法时只修复对应字段并原子写回；整份损坏时先备份为 `runtime-resources.corrupt-*.bak`；合法但暂时不可达的 URL 不会被重写。资源文件可修改并保留合法自定义项，但不能关闭 TLS 校验、协议安全约束、DNS 守护、路由或防火墙规则；修改在下次启动生效。
+`runtime-resources.json` 保存可变上游资源，首次启动时由内嵌可信默认值生成，GUI、CLI 和后台 guard 共用一次初始化得到的只读快照。当前 schema v1 覆盖 VPN Gate 直连 API、pool 镜像、ip-api/ipwho 分类地址、数据面与吞吐探测源、OpenVPN/订阅/核心延迟/DoH/IPv6 出口探测地址，以及 WARP/MASQUE 端口表与 IPv6 扫描种子。GUI 空闲位置探测复用 `data_plane_urls` 和 ipwho 分类源，不再单独硬编码地址。文件缺失或单字段非法时只修复对应字段并原子写回；整份损坏时先备份为 `runtime-resources.corrupt-*.bak`；合法但暂时不可达的 URL 不会被重写。资源文件可修改并保留合法自定义项，但不能关闭 TLS 校验、协议安全约束、DNS 守护、路由或防火墙规则；修改在下次启动生效。
+
+`sources.warp_registration_url` 与 `sources.masque_registration_url` 仅允许官方 `api.cloudflareclient.com` 下的 `/v0aXXXX/reg` 版本路径；注册请求禁止任何重定向，避免公钥或设备令牌被转发。`sources.masque_connect_uri` 只允许官方 `https://cloudflareaccess.com`。`sources.geo_data_source_order` 只能启停、重排代码批准的五个 Geo 镜像，不能注入新主机。应用自更新、mihomo 核心更新源和第三方注册 relay 仍固定在受控代码中，待发布方签名/固定摘要校验落地前不开放任意 URL。
+
+`sources.dns_resolvers` 单独保存公共 DNS 服务：国内解析器 IP、国内 DoH URL、仅用于解析 DoH 域名的国内明文 bootstrap、境外 IPv4/IPv6 DoH URL 和国内 DNS 服务域名。IPv4/IPv6 URL 要求对应地址族公网 IP 字面量，所有地址拒绝私网、回环、链路本地、组播、文档保留和 `198.18.0.0/15`；境外不开放明文 DNS。mihomo DNS、DoH 阻断规则和订阅延迟规则共享同一快照。TUN/DNS 守护内部地址、ULA、端口与回滚算法不属于该组。
 
 如果启动初始化实际修复了损坏/非法字段，或资源值被合法自定义为不同于默认值，首次进入“日志”页时会在最新可见行追加一条橙色 WARN：“请勿随意变更文件，会影响软件性能和使用。”同一启动轮只追加一次。首次正常生成默认文件或稳定默认文件不会显示该告警。
 
 GUI 运行期间每约 2 秒只读比较资源文件内容和新增损坏备份。运行中删除、破坏或合法改写文件时，主实例会即时调用同一修复器并把橙色 WARN 追加到当前日志末尾；其他实例创建的新 `.corrupt-*.bak` 也会被主实例发现。为避免连接中途改变协议，运行中的内存参数快照不会热更新，合法新值在下次启动生效。
 
-`tunables.warp` 已开放 WARP/MASQUE 连接尝试上限、提前停止数、验证重试间隔、最低下行 Bps、速度重试次数、确认下载字节数/超时、MASQUE 冷启动单源超时/总预算，以及 TUN 适配器就绪等待/轮询间隔。字段名直接标明 `bps`、`bytes`、`seconds`、`ms` 单位；超范围字段回落默认，MASQUE 预算小于单源超时或 TUN 轮询不小于等待时间时成对回落默认。Psiphon、VPN Gate 专用调优和健康守护参数仍留在后续批次。
+`tunables.warp` 已开放 WARP/MASQUE 连接尝试上限、提前停止数、验证重试间隔、最低下行 Bps、速度重试次数、确认下载字节数/超时、MASQUE 冷启动单源超时/总预算，以及 TUN 适配器就绪等待/轮询间隔。字段名直接标明 `bps`、`bytes`、`seconds`、`ms` 单位；超范围字段回落默认，MASQUE 预算小于单源超时或 TUN 轮询不小于等待时间时成对回落默认。
 
-`tunables.vpngate` 已开放缓存/失败记忆/最近成功/速度记忆 TTL、最大节点数、解析上限、单次连接候选数、订阅前站数、直连/代理/分类超时、TCP 探测并发与超时、race grace、云端 pool 超时与最大年龄。`parse_cap` 必须不小于 `max_nodes`、`connect_nodes` 不得大于 `max_nodes`，约束矛盾时三项成组回落默认；单位均写入字段名。OpenVPN 自动探针、Psiphon 与健康守护参数仍留在后续批次。
+`tunables.vpngate` 已开放缓存/失败记忆/最近成功/速度记忆 TTL、最大节点数、解析上限、单次连接候选数、订阅前站数、直连/代理/分类超时、TCP 探测并发与超时、race grace、云端 pool 超时与最大年龄。`parse_cap` 必须不小于 `max_nodes`、`connect_nodes` 不得大于 `max_nodes`，约束矛盾时三项成组回落默认；单位均写入字段名。
 
 `tunables.openvpn_probe` 已开放握手等待、TCP 预检超时、最小下载样本、下载窗口、采样预热/分段、单节点字节、总字节、总上限、单节点超时、手动并发、UDP 自动排序并发和临时 mixed/API 端口。采样、流量、超时、并发、端口跨字段矛盾按相关字段组回落默认；运行中的探针批次串行约束仍由代码保证。
+
+`tunables.openvpn` 是实际建立 OpenVPN 出口的主连接组，可调整基础端点与中继组合尝试上限、mihomo 出站握手超时、完整窗口宽限、已证明路径后的短握手窗口、验证下载字节数与超时、最低可用 Bps 和速度重试次数。完整预热窗口由 `handshake_timeout_seconds + warmup_grace_seconds` 计算，控制器单次预热上限等于出站握手超时；`proven_warmup_window_seconds` 必须严格小于完整窗口，矛盾时这三个相关字段成组回落默认。它与只负责测速的 `openvpn_probe` 组相互独立。
+
+`tunables.psiphon` 是实际建立 Psiphon 出口时的连接预算，可调整等待底座 underlay 数据面、等待侧车本地 SOCKS 监听、等待真实隧道通知、最终出口测速字节数与超时、最低可用 Bps 和因偏慢重启服务器的次数。连接路径与健康修复共用同一组超时；慢但可用的 Psiphon 出口不会被误判失败，健康守护连续重启上限仍保留在受控代码中。
+
+`tunables.health` 控制独立健康守护每轮探活间隔、连续失败后触发修复的阈值、单数据源探测超时和整轮探测总预算。默认每10秒检查、连续3次失败才修复、单源5秒、整轮17秒；若整轮预算小于单源超时，两者成对回落默认。后两项同时用于首次连接的稳态数据面探测；MASQUE 冷启动的专用更宽窗口仍由 `tunables.warp` 管理。健康所有权、修复顺序、连续失败清零和用户断开优先等安全逻辑不开放。
+
+`tunables.ranking` 控制启用“速度优先”排序时最多实测多少个延迟靠前的候选：普通端点默认4个、MASQUE 默认8个，并开放不同吞吐档位的最小倍率（默认1.5倍）与稳态采样的分段宽度（默认500ms）。MASQUE 探测数不得小于普通端点，否则两者成对回落默认；倍率必须大于1且不超过10，分段范围为50～2000ms。排序模式、并行流数、预热/稳态窗口、中位值算法和核心能力探测仍由受控代码管理。
+
+`tunables.subscription` 开放订阅拉取单次超时（默认20秒）、父级总超时（默认50秒）、最大尝试次数（默认3）、重试间隔（默认700ms）和订阅节点延迟测试上限（默认5000ms）。总超时不得小于单次超时；响应体上限、SSRF/主机校验、重定向限制和节点字段白名单仍保留在代码。探测地址字段只允许 HTTPS，OpenVPN/核心延迟的明文 gstatic 兼容目标必须显式指向 `www.gstatic.com`；IPv6 trace 必须使用无 zone 的 IPv6 字面量。
 
 ## Psiphon 出口
 
