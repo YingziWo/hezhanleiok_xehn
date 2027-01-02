@@ -37,6 +37,28 @@
     MASQUE 冷启动探针和 TUN 就绪等待；字段带 bps/bytes/seconds/ms 单位。
   · tunables.vpngate 可调整 VPN Gate 缓存/失败记忆 TTL、节点与解析上限、
     候选数、订阅前站、拉取/分类超时、探测并发与 race grace；字段带单位。
+  · sources 还可调整 OpenVPN、订阅延迟、核心延迟、DNS 与 IPv6 出口探测
+    地址；network.ipv6_scan_seed 可调整 IPv6 可达性扫描种子。明文 HTTP
+    仅允许明确兼容的 gstatic 探测项，IPv6 trace 必须是 IPv6 字面量。
+  · WARP/MASQUE 注册仅允许 api.cloudflareclient.com 的版本化 /v0aXXXX/reg
+    路径，注册请求拒绝重定向；MASQUE CONNECT URI 只允许官方地址。Geo
+    镜像只能启停和重排代码批准的五个来源；应用/核心更新源仍固定在代码中。
+  · sources.dns_resolvers 可调整国内解析器IP、国内DoH、bootstrap、境外
+    IPv4/IPv6 DoH和DNS服务域名；只接受公网单播地址，境外必须HTTPS且
+    地址族匹配。198.18.0.0/15、ULA与本地1053端口等内部资源不在此文件。
+  · tunables.openvpn 可调整实际建立出口时的组合尝试上限、出站握手超时、
+    完整/已证明路径窗口、验证下载字节数与超时、最低可用 Bps 和速度重试；
+    完整窗口与单次预热上限由握手超时自动派生，短窗口必须小于完整窗口。
+  · tunables.psiphon 可调整 underlay 数据面、侧车本地 SOCKS 与真实隧道
+    等待上限，以及出口测速字节数、超时、最低 Bps 和偏慢重启次数；健康
+    守护的连续重启上限仍由受控代码管理。
+  · tunables.health 可调整健康守护检查间隔、连续失败阈值、单源探测超时
+    与整轮预算；整轮预算不得小于单源窗口。MASQUE 冷启动窗口仍归 warp 组，
+    健康所有权、修复顺序和用户断开优先等逻辑不开放。
+  · tunables.ranking 可调整速度排序的普通端点探测数、MASQUE 探测数、
+    吞吐档位倍率和稳态采样的分段宽度；MASQUE 探测数不得小于普通端点。
+  · tunables.subscription 可调整订阅单次/总超时、最大尝试次数、重试间隔
+    与延迟测试上限；总超时不得小于单次超时，SSRF 与响应体上限不开放。
   · tunables.openvpn_probe 可调整 OpenVPN 握手/下载采样、字节预算、
     节点超时、手动/UDP自动并发和临时探针端口；仍保持进程内批次串行。
 
