@@ -5,14 +5,19 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/xhwarp/warp-client/internal/core"
 )
 
 const (
@@ -22,24 +27,79 @@ const (
 
 var errRuntimeResourcesNewerSchema = errors.New("runtime-resources.json 来自更新版本的 XEHN")
 
+// runtimeResourceReadme 是写入资源文件开头的双语使用边界。JSON 没有注释，
+// 因此将它作为普通对象保存在 `_readme`；加载器每次启动都会恢复为内置说明，
+// 用户修改这段话不会改变程序行为，也不会触发表篡改告警。
+type runtimeResourceReadme struct {
+	Chinese []string `json:"zh-CN"`
+	English []string `json:"en"`
+}
+
+func defaultRuntimeResourceReadme() runtimeResourceReadme {
+	return runtimeResourceReadme{
+		Chinese: []string{
+			"用途：本文件是 XEHN 的运行时资源覆盖文件，只保存可变的公共上游地址、端口和调优数值。",
+			"允许：仅修改或补充 schema 已定义字段中的合法值；列表可按字段规范增加、删除、排序，但不得超过去重与长度上限。",
+			"不允许：不要写入账号、私钥、令牌、命令、脚本、程序、HTML或其他可执行内容；不要添加未定义字段来期待新功能，未知字段只会原样保留但不会生效；不能关闭 TLS、协议安全、DNS守护、路由、防火墙或清理校验。",
+			"规范：字段名和类型必须保持原样；URL使用该字段规定的协议与可信主机；端口、时长、并发、字节数和倍率必须在允许范围内；跨字段矛盾会按组回落默认值。",
+			"生效：修改前请备份。合法修改或修复仅在下次启动生效，运行中只告警不热更新；非法或损坏字段会自动恢复默认并生成 .bak。",
+			"恢复：不确定或配置错误时删除本文件并重启程序，会自动重建内置默认值；不要用猜测的地址或随意编写的外部文件替代默认配置。",
+		},
+		English: []string{
+			"Purpose: This is XEHN's runtime resource override file. It stores only mutable public upstream addresses, ports, and tuning values.",
+			"Allowed: Change or extend values only in schema-defined fields. Lists may be added to, removed from, or reordered within their documented limits and validation rules.",
+			"Not allowed: Never place accounts, private keys, tokens, commands, scripts, executables, HTML, or other executable content here. Undefined fields are preserved but ignored and do not enable features. This file cannot disable TLS, protocol security, DNS guard, routing, firewall, or cleanup checks.",
+			"Format: Keep field names and JSON types unchanged. URLs must use the protocol and trusted hosts required by that field. Ports, durations, concurrency, byte budgets, and ratios must stay within valid ranges. Conflicting related fields fall back to defaults as a group.",
+			"Activation: Back up before editing. Valid changes and repairs take effect on the next start only; a running process warns but never hot-reloads. Invalid or corrupt fields fall back automatically and a .bak is created.",
+			"Recovery: If unsure or misconfigured, delete this file and restart XEHN to rebuild built-in defaults. Never replace defaults with guessed addresses or untrusted files.",
+		},
+	}
+}
+
+var runtimeRegistrationPathRE = regexp.MustCompile(`^/v0a[0-9a-f]{4}/reg$`)
+var runtimeDNSDomainRE = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$`)
+
 // runtimeSourceResources 是阶段 3 将迁入业务调用的第一批上游地址。
 // 当前只由加载器维护，运行路径仍读取原常量，确保资源外置基础设施先独立验证。
 type runtimeSourceResources struct {
-	VPNGateAPIURL          string   `json:"vpngate_api_url"`
-	VPNGatePoolURLs        []string `json:"vpngate_pool_urls"`
-	IPAPIBatchURL          string   `json:"ip_api_batch_url"`
-	IPWhoBaseURL           string   `json:"ipwho_base_url"`
-	DataPlaneURLs          []string `json:"data_plane_urls"`
-	ThroughputPrimaryURL   string   `json:"throughput_primary_url"`
-	ThroughputFallbackURLs []string `json:"throughput_fallback_urls"`
+	VPNGateAPIURL          string                      `json:"vpngate_api_url"`
+	VPNGatePoolURLs        []string                    `json:"vpngate_pool_urls"`
+	IPAPIBatchURL          string                      `json:"ip_api_batch_url"`
+	IPWhoBaseURL           string                      `json:"ipwho_base_url"`
+	DataPlaneURLs          []string                    `json:"data_plane_urls"`
+	ThroughputPrimaryURL   string                      `json:"throughput_primary_url"`
+	ThroughputFallbackURLs []string                    `json:"throughput_fallback_urls"`
+	OpenVPNProbeURL        string                      `json:"openvpn_probe_url"`
+	LatencyProbeURL        string                      `json:"latency_probe_url"`
+	CoreLatencyProbeURL    string                      `json:"core_latency_probe_url"`
+	DNSProbeURL            string                      `json:"dns_probe_url"`
+	IPv6TraceProbeURL      string                      `json:"ipv6_trace_probe_url"`
+	IPv6FallbackProbeURL   string                      `json:"ipv6_fallback_probe_url"`
+	WarpRegistrationURL    string                      `json:"warp_registration_url"`
+	MasqueRegistrationURL  string                      `json:"masque_registration_url"`
+	MasqueConnectURI       string                      `json:"masque_connect_uri"`
+	GeoDataSourceOrder     []string                    `json:"geo_data_source_order"`
+	DNSResolvers           runtimeDNSResolverResources `json:"dns_resolvers"`
+}
+
+// runtimeDNSResolverResources 只保存公共 DNS 服务地址。TUN 内部对端、ULA、
+// 本地监听端口和 DNS 守护算法不在此组，继续由代码管理。
+type runtimeDNSResolverResources struct {
+	DomesticResolverIPs  []string `json:"domestic_resolver_ips"`
+	DomesticDoHURLs      []string `json:"domestic_doh_urls"`
+	DomesticBootstrapIPs []string `json:"domestic_bootstrap_ips"`
+	ForeignDoHIPv4URLs   []string `json:"foreign_doh_ipv4_urls"`
+	ForeignDoHIPv6URLs   []string `json:"foreign_doh_ipv6_urls"`
+	DomesticDNSDomains   []string `json:"domestic_dns_domains"`
 }
 
 // runtimeNetworkResources 是阶段 4 的端口表。端口属于协议可用性边界，
 // 只允许合法端口整数并限制列表长度；核心能力检查仍由原扫描流程执行。
 type runtimeNetworkResources struct {
-	WarpPrimaryPorts  []int `json:"warp_primary_ports"`
-	WarpExtendedPorts []int `json:"warp_extended_ports"`
-	MasquePorts       []int `json:"masque_ports"`
+	WarpPrimaryPorts  []int  `json:"warp_primary_ports"`
+	WarpExtendedPorts []int  `json:"warp_extended_ports"`
+	MasquePorts       []int  `json:"masque_ports"`
+	IPv6ScanSeed      string `json:"ipv6_scan_seed"`
 }
 
 // runtimeWarpTunables 是 WARP/MASQUE 连接预算与 TUN 就绪参数。
@@ -59,9 +119,71 @@ type runtimeWarpTunables struct {
 }
 
 type runtimeTunablesResources struct {
-	Warp         runtimeWarpTunables         `json:"warp"`
-	VPNGate      runtimeVPNGateTunables      `json:"vpngate"`
-	OpenVPNProbe runtimeOpenVPNProbeTunables `json:"openvpn_probe"`
+	Warp         runtimeWarpTunables           `json:"warp"`
+	VPNGate      runtimeVPNGateTunables        `json:"vpngate"`
+	OpenVPN      runtimeOpenVPNConnectTunables `json:"openvpn"`
+	Psiphon      runtimePsiphonConnectTunables `json:"psiphon"`
+	Health       runtimeHealthGuardTunables    `json:"health"`
+	Ranking      runtimeRankingTunables        `json:"ranking"`
+	Subscription runtimeSubscriptionTunables   `json:"subscription"`
+	OpenVPNProbe runtimeOpenVPNProbeTunables   `json:"openvpn_probe"`
+}
+
+// runtimeOpenVPNConnectTunables 是实际建立一个 OpenVPN 出口时的候选、
+// 握手、速度门槛与测速预算。自动测速探针使用独立 openvpn_probe 组，
+// 两组互不覆盖；完整握手窗口和单次控制器预热上限由这里的基础字段派生。
+type runtimeOpenVPNConnectTunables struct {
+	MaxAttempts               int   `json:"max_attempts"`
+	HandshakeTimeoutSeconds   int   `json:"handshake_timeout_seconds"`
+	WarmupGraceSeconds        int   `json:"warmup_grace_seconds"`
+	ProvenWarmupWindowSeconds int   `json:"proven_warmup_window_seconds"`
+	SpeedProbeBytes           int   `json:"speed_probe_bytes"`
+	SpeedProbeTimeoutSeconds  int   `json:"speed_probe_timeout_seconds"`
+	MinBps                    int64 `json:"min_bps"`
+	SpeedRetries              int   `json:"speed_retries"`
+}
+
+// runtimePsiphonConnectTunables 是实际连接 Psiphon 出口时等待底座数据面、
+// 侧车本地 SOCKS、真实隧道通知以及验证出口速度的预算。它属于连接路径，
+// 不控制健康守护连续重启次数或协议加密参数。
+type runtimePsiphonConnectTunables struct {
+	TunnelWaitSeconds        int   `json:"tunnel_wait_seconds"`
+	SocksWaitSeconds         int   `json:"socks_wait_seconds"`
+	UnderlayProbeTimeout     int   `json:"underlay_probe_timeout_seconds"`
+	SpeedProbeBytes          int   `json:"speed_probe_bytes"`
+	SpeedProbeTimeoutSeconds int   `json:"speed_probe_timeout_seconds"`
+	MinBps                   int64 `json:"min_bps"`
+	SpeedRetries             int   `json:"speed_retries"`
+}
+
+// runtimeHealthGuardTunables 是独立健康守护的轮询与判定预算。probe_* 同时
+// 服务首次连接的稳态数据面探测；MASQUE 冷启动专用窗口仍属于 tunables.warp，
+// 不会被这里的常规超时覆盖。
+type runtimeHealthGuardTunables struct {
+	IntervalSeconds     int `json:"interval_seconds"`
+	FailLimit           int `json:"fail_limit"`
+	ProbeTimeoutSeconds int `json:"probe_timeout_seconds"`
+	ProbeBudgetSeconds  int `json:"probe_budget_seconds"`
+}
+
+// runtimeRankingTunables 是端点速度排序的采样范围与通用测速口径。排序模式
+// 本身仍由用户设置或环境变量选择；本组只控制最多测几个候选、档位倍率与
+// 稳态采样的分段宽度，不开放核心能力探测、并发流数或中位值算法。
+type runtimeRankingTunables struct {
+	EndpointRankProbeCount int     `json:"endpoint_rank_probe_count"`
+	MasqueRankProbeCount   int     `json:"masque_rank_probe_count"`
+	SpeedTierRatio         float64 `json:"speed_tier_ratio"`
+	RankSegmentMS          int     `json:"rank_segment_ms"`
+}
+
+// runtimeSubscriptionTunables 是导入订阅与订阅节点延迟测试的等待/重试预算。
+// 它不开放订阅 URL、SSRF 主机校验、响应体上限或节点字段白名单。
+type runtimeSubscriptionTunables struct {
+	FetchTimeoutSeconds int `json:"fetch_timeout_seconds"`
+	TotalTimeoutSeconds int `json:"total_timeout_seconds"`
+	MaxAttempts         int `json:"max_attempts"`
+	RetryDelayMS        int `json:"retry_delay_ms"`
+	DelayTestTimeoutMS  int `json:"delay_test_timeout_ms"`
 }
 
 // runtimeOpenVPNProbeTunables 是手动测速与 UDP 自动排序共用的 OpenVPN 探针预算。
@@ -144,6 +266,24 @@ func defaultRuntimeSourceResources() runtimeSourceResources {
 			"https://ajax.googleapis.com/ajax/libs/threejs/r84/three.min.js",
 			"https://unpkg.com/three@0.160.0/build/three.min.js",
 		},
+		OpenVPNProbeURL:       "http://www.gstatic.com/generate_204",
+		LatencyProbeURL:       "https://www.gstatic.com/generate_204",
+		CoreLatencyProbeURL:   "http://www.gstatic.com/generate_204",
+		DNSProbeURL:           "https://dns.google/resolve?name=cloudflare.com&type=A",
+		IPv6TraceProbeURL:     "https://[2606:4700:4700::1111]/cdn-cgi/trace",
+		IPv6FallbackProbeURL:  "https://api6.ipify.org",
+		WarpRegistrationURL:   "https://api.cloudflareclient.com/v0a4005/reg",
+		MasqueRegistrationURL: "https://api.cloudflareclient.com/v0a4471/reg",
+		MasqueConnectURI:      "https://cloudflareaccess.com",
+		GeoDataSourceOrder:    []string{"jsDelivr", "Fastly", "ghproxy.net", "gh-proxy.com", "github.com"},
+		DNSResolvers: runtimeDNSResolverResources{
+			DomesticResolverIPs:  []string{"223.5.5.5", "223.6.6.6", "119.29.29.29", "182.254.116.116", "114.114.114.114", "114.114.115.115", "180.76.76.76", "2400:3200::1", "2400:3200:baba::1", "2402:4e00::"},
+			DomesticDoHURLs:      []string{"https://223.6.6.6/dns-query", "https://1.12.12.12/dns-query"},
+			DomesticBootstrapIPs: []string{"223.5.5.5", "119.29.29.29"},
+			ForeignDoHIPv4URLs:   []string{"https://8.8.8.8/dns-query", "https://1.1.1.1/dns-query", "https://1.0.0.1/dns-query"},
+			ForeignDoHIPv6URLs:   []string{"https://[2606:4700:4700::1111]/dns-query", "https://[2606:4700:4700::1001]/dns-query", "https://[2001:4860:4860::8888]/dns-query"},
+			DomesticDNSDomains:   []string{"alidns.com", "doh.pub", "dot.pub", "360.cn", "onedns.net"},
+		},
 	}
 }
 
@@ -157,7 +297,8 @@ func defaultRuntimeNetworkResources() runtimeNetworkResources {
 			2371, 2506, 3138, 3476, 3581, 3854, 4177, 4198, 4233, 5279,
 			5956, 7103, 7152, 7156, 7281, 7559, 8319, 8742, 8854, 8886,
 		},
-		MasquePorts: []int{443, 500, 1701, 4500, 4443, 8443, 8095},
+		MasquePorts:  []int{443, 500, 1701, 4500, 4443, 8443, 8095},
+		IPv6ScanSeed: "[2606:4700:d0::a29f:c001]:2408",
 	}
 }
 
@@ -198,6 +339,59 @@ func defaultRuntimeVPNGateTunables() runtimeVPNGateTunables {
 	}
 }
 
+func defaultRuntimeOpenVPNConnectTunables() runtimeOpenVPNConnectTunables {
+	return runtimeOpenVPNConnectTunables{
+		MaxAttempts:               4,
+		HandshakeTimeoutSeconds:   30,
+		WarmupGraceSeconds:        2,
+		ProvenWarmupWindowSeconds: 14,
+		SpeedProbeBytes:           24 << 20,
+		SpeedProbeTimeoutSeconds:  20,
+		MinBps:                    150 * 1024,
+		SpeedRetries:              2,
+	}
+}
+
+func defaultRuntimePsiphonConnectTunables() runtimePsiphonConnectTunables {
+	return runtimePsiphonConnectTunables{
+		TunnelWaitSeconds:        30,
+		SocksWaitSeconds:         12,
+		UnderlayProbeTimeout:     15,
+		SpeedProbeBytes:          24 << 20,
+		SpeedProbeTimeoutSeconds: 10,
+		MinBps:                   150 * 1024,
+		SpeedRetries:             1,
+	}
+}
+
+func defaultRuntimeHealthGuardTunables() runtimeHealthGuardTunables {
+	return runtimeHealthGuardTunables{
+		IntervalSeconds:     10,
+		FailLimit:           3,
+		ProbeTimeoutSeconds: 5,
+		ProbeBudgetSeconds:  17,
+	}
+}
+
+func defaultRuntimeRankingTunables() runtimeRankingTunables {
+	return runtimeRankingTunables{
+		EndpointRankProbeCount: 4,
+		MasqueRankProbeCount:   8,
+		SpeedTierRatio:         1.5,
+		RankSegmentMS:          500,
+	}
+}
+
+func defaultRuntimeSubscriptionTunables() runtimeSubscriptionTunables {
+	return runtimeSubscriptionTunables{
+		FetchTimeoutSeconds: 20,
+		TotalTimeoutSeconds: 50,
+		MaxAttempts:         3,
+		RetryDelayMS:        700,
+		DelayTestTimeoutMS:  5000,
+	}
+}
+
 func defaultRuntimeOpenVPNProbeTunables() runtimeOpenVPNProbeTunables {
 	return runtimeOpenVPNProbeTunables{
 		HandshakeAttemptSeconds: 20,
@@ -221,7 +415,7 @@ func defaultRuntimeResourcesSnapshot() runtimeResourcesSnapshot {
 	return runtimeResourcesSnapshot{
 		sources:  cloneRuntimeSourceResources(defaultRuntimeSourceResources()),
 		network:  cloneRuntimeNetworkResources(defaultRuntimeNetworkResources()),
-		tunables: runtimeTunablesResources{Warp: defaultRuntimeWarpTunables(), VPNGate: defaultRuntimeVPNGateTunables(), OpenVPNProbe: defaultRuntimeOpenVPNProbeTunables()},
+		tunables: runtimeTunablesResources{Warp: defaultRuntimeWarpTunables(), VPNGate: defaultRuntimeVPNGateTunables(), OpenVPN: defaultRuntimeOpenVPNConnectTunables(), Psiphon: defaultRuntimePsiphonConnectTunables(), Health: defaultRuntimeHealthGuardTunables(), Ranking: defaultRuntimeRankingTunables(), Subscription: defaultRuntimeSubscriptionTunables(), OpenVPNProbe: defaultRuntimeOpenVPNProbeTunables()},
 	}
 }
 
@@ -230,6 +424,13 @@ func cloneRuntimeSourceResources(in runtimeSourceResources) runtimeSourceResourc
 	out.VPNGatePoolURLs = append([]string(nil), in.VPNGatePoolURLs...)
 	out.DataPlaneURLs = append([]string(nil), in.DataPlaneURLs...)
 	out.ThroughputFallbackURLs = append([]string(nil), in.ThroughputFallbackURLs...)
+	out.GeoDataSourceOrder = append([]string(nil), in.GeoDataSourceOrder...)
+	out.DNSResolvers.DomesticResolverIPs = append([]string(nil), in.DNSResolvers.DomesticResolverIPs...)
+	out.DNSResolvers.DomesticDoHURLs = append([]string(nil), in.DNSResolvers.DomesticDoHURLs...)
+	out.DNSResolvers.DomesticBootstrapIPs = append([]string(nil), in.DNSResolvers.DomesticBootstrapIPs...)
+	out.DNSResolvers.ForeignDoHIPv4URLs = append([]string(nil), in.DNSResolvers.ForeignDoHIPv4URLs...)
+	out.DNSResolvers.ForeignDoHIPv6URLs = append([]string(nil), in.DNSResolvers.ForeignDoHIPv6URLs...)
+	out.DNSResolvers.DomesticDNSDomains = append([]string(nil), in.DNSResolvers.DomesticDNSDomains...)
 	return out
 }
 
@@ -282,12 +483,36 @@ func (s runtimeResourcesSnapshot) MasquePorts() []int {
 	return append([]int(nil), s.network.MasquePorts...)
 }
 
+func (s runtimeResourcesSnapshot) IPv6ScanSeed() string {
+	return s.network.IPv6ScanSeed
+}
+
 func (s runtimeResourcesSnapshot) WarpTunables() runtimeWarpTunables {
 	return s.tunables.Warp
 }
 
 func (s runtimeResourcesSnapshot) VPNGateTunables() runtimeVPNGateTunables {
 	return s.tunables.VPNGate
+}
+
+func (s runtimeResourcesSnapshot) OpenVPNConnectTunables() runtimeOpenVPNConnectTunables {
+	return s.tunables.OpenVPN
+}
+
+func (s runtimeResourcesSnapshot) PsiphonConnectTunables() runtimePsiphonConnectTunables {
+	return s.tunables.Psiphon
+}
+
+func (s runtimeResourcesSnapshot) HealthGuardTunables() runtimeHealthGuardTunables {
+	return s.tunables.Health
+}
+
+func (s runtimeResourcesSnapshot) RankingTunables() runtimeRankingTunables {
+	return s.tunables.Ranking
+}
+
+func (s runtimeResourcesSnapshot) SubscriptionTunables() runtimeSubscriptionTunables {
+	return s.tunables.Subscription
 }
 
 func (s runtimeResourcesSnapshot) OpenVPNProbeTunables() runtimeOpenVPNProbeTunables {
@@ -389,6 +614,32 @@ func applyRuntimeSourceResources(snap runtimeResourcesSnapshot) {
 	dataPlaneSources = append([]string(nil), s.DataPlaneURLs...)
 	throughputPrimaryFmt = s.ThroughputPrimaryURL
 	throughputFallbackURLs = append([]string(nil), s.ThroughputFallbackURLs...)
+	probeHandshakeURL = s.OpenVPNProbeURL
+	subDelayTestURL = s.LatencyProbeURL
+	coreLatencyProbeURL = s.CoreLatencyProbeURL
+	dnsTunnelProbeURL = s.DNSProbeURL
+	ipv6TraceProbeURL = s.IPv6TraceProbeURL
+	ipv6FallbackProbeURL = s.IPv6FallbackProbeURL
+	regBaseURL = s.WarpRegistrationURL
+	if u, err := url.Parse(s.WarpRegistrationURL); err == nil && u.Hostname() != "" {
+		apiReachURL = u.Scheme + "://" + u.Host + "/"
+	}
+	masqueRegURL = s.MasqueRegistrationURL
+	masqueConnectURI = s.MasqueConnectURI
+	if err := core.SetGeoDataSourceOrder(s.GeoDataSourceOrder); err != nil {
+		_ = core.SetGeoDataSourceOrder(defaultRuntimeSourceResources().GeoDataSourceOrder)
+	}
+	dns := s.DNSResolvers
+	domesticResolverIPs = append([]string(nil), dns.DomesticResolverIPs...)
+	domesticResolvers = make(map[string]bool, len(domesticResolverIPs))
+	for _, ip := range domesticResolverIPs {
+		domesticResolvers[ip] = true
+	}
+	defaultDomesticDNS = append([]string(nil), dns.DomesticDoHURLs...)
+	plainDomesticBootstrap = append([]string(nil), dns.DomesticBootstrapIPs...)
+	foreignDoHIPv4URLs = append([]string(nil), dns.ForeignDoHIPv4URLs...)
+	foreignDoHIPv6URLs = append([]string(nil), dns.ForeignDoHIPv6URLs...)
+	cnDNSDomains = append([]string(nil), dns.DomesticDNSDomains...)
 	primaryWarpPorts = append([]int(nil), snap.network.WarpPrimaryPorts...)
 	extendedWarpPorts = append([]int(nil), snap.network.WarpExtendedPorts...)
 	warpPorts = primaryWarpPorts
@@ -397,6 +648,7 @@ func applyRuntimeSourceResources(snap runtimeResourcesSnapshot) {
 	}
 	masqueEndpointPorts = append([]int(nil), snap.network.MasquePorts...)
 	masqueRoundTargets = len(masquePoolsV4) * len(masqueEndpointPorts)
+	ipv6ScanSeed = snap.network.IPv6ScanSeed
 	w := snap.tunables.Warp
 	connectMaxAttempts = w.ConnectMaxAttempts
 	connectEarlyStop = w.ConnectEarlyStop
@@ -426,6 +678,41 @@ func applyRuntimeSourceResources(snap runtimeResourcesSnapshot) {
 	vpnGateRaceGrace = time.Duration(g.RaceGraceMS) * time.Millisecond
 	vpnGateCloudTimeout = time.Duration(g.CloudTimeoutSeconds) * time.Second
 	vpnGateCloudMaxAge = time.Duration(g.CloudMaxAgeSeconds) * time.Second
+	o := snap.tunables.OpenVPN
+	openvpnMaxAttempts = o.MaxAttempts
+	openvpnHandshakeTimeout = o.HandshakeTimeoutSeconds
+	// 完整窗口和控制器单次预热上限由握手超时派生，避免三个字段互相矛盾。
+	openvpnWarmupWindow = time.Duration(o.HandshakeTimeoutSeconds+o.WarmupGraceSeconds) * time.Second
+	openvpnProvenWarmupWindow = time.Duration(o.ProvenWarmupWindowSeconds) * time.Second
+	openvpnWarmupProbeTimeout = time.Duration(o.HandshakeTimeoutSeconds) * time.Second
+	openvpnSpeedProbeBytes = o.SpeedProbeBytes
+	openvpnSpeedProbeTimeout = time.Duration(o.SpeedProbeTimeoutSeconds) * time.Second
+	openvpnMinBps = o.MinBps
+	openvpnSpeedRetries = o.SpeedRetries
+	ph := snap.tunables.Psiphon
+	psiphonTunnelWait = time.Duration(ph.TunnelWaitSeconds) * time.Second
+	psiphonSocksWait = time.Duration(ph.SocksWaitSeconds) * time.Second
+	underlayProbeTimeout = time.Duration(ph.UnderlayProbeTimeout) * time.Second
+	psiphonSpeedProbeBytes = ph.SpeedProbeBytes
+	psiphonSpeedProbeTimeout = time.Duration(ph.SpeedProbeTimeoutSeconds) * time.Second
+	psiphonMinBps = ph.MinBps
+	psiphonSpeedRetries = ph.SpeedRetries
+	hg := snap.tunables.Health
+	healthInterval = time.Duration(hg.IntervalSeconds) * time.Second
+	healthFailLimit = hg.FailLimit
+	probeTimeout = time.Duration(hg.ProbeTimeoutSeconds) * time.Second
+	probeBudget = time.Duration(hg.ProbeBudgetSeconds) * time.Second
+	rk := snap.tunables.Ranking
+	endpointRankProbeCount = rk.EndpointRankProbeCount
+	masqueRankProbeCount = rk.MasqueRankProbeCount
+	speedTierRatio = rk.SpeedTierRatio
+	rankSeg = time.Duration(rk.RankSegmentMS) * time.Millisecond
+	sb := snap.tunables.Subscription
+	defaultFetchTimeout = time.Duration(sb.FetchTimeoutSeconds) * time.Second
+	subscriptionTotalTimeout = time.Duration(sb.TotalTimeoutSeconds) * time.Second
+	subscriptionMaxAttempts = sb.MaxAttempts
+	subscriptionRetryDelay = time.Duration(sb.RetryDelayMS) * time.Millisecond
+	subDelayTimeoutMS = sb.DelayTestTimeoutMS
 	p := snap.tunables.OpenVPNProbe
 	probeHandshakeAttempt = time.Duration(p.HandshakeAttemptSeconds) * time.Second
 	probeReachTimeout = time.Duration(p.ReachTimeoutSeconds) * time.Second
@@ -445,17 +732,24 @@ func applyRuntimeSourceResources(snap runtimeResourcesSnapshot) {
 
 func runtimeResourcesDefaultBytes() ([]byte, error) {
 	file := struct {
+		Readme        runtimeResourceReadme    `json:"_readme"`
 		SchemaVersion int                      `json:"schema_version"`
 		Sources       runtimeSourceResources   `json:"sources"`
 		Network       runtimeNetworkResources  `json:"network"`
 		Tunables      runtimeTunablesResources `json:"tunables"`
 	}{
+		Readme:        defaultRuntimeResourceReadme(),
 		SchemaVersion: runtimeResourcesSchemaVersion,
 		Sources:       defaultRuntimeSourceResources(),
 		Network:       defaultRuntimeNetworkResources(),
 		Tunables: runtimeTunablesResources{
 			Warp:         defaultRuntimeWarpTunables(),
 			VPNGate:      defaultRuntimeVPNGateTunables(),
+			OpenVPN:      defaultRuntimeOpenVPNConnectTunables(),
+			Psiphon:      defaultRuntimePsiphonConnectTunables(),
+			Health:       defaultRuntimeHealthGuardTunables(),
+			Ranking:      defaultRuntimeRankingTunables(),
+			Subscription: defaultRuntimeSubscriptionTunables(),
 			OpenVPNProbe: defaultRuntimeOpenVPNProbeTunables(),
 		},
 	}
@@ -526,8 +820,13 @@ func loadRuntimeResourcesAt(path string) (runtimeResourcesSnapshot, runtimeResou
 	}
 	report.RepairedFields = append(report.RepairedFields, tunableRepairs...)
 	snapshot.tunables = tunables
+	readmeRaw := mustMarshalRuntimeValue(defaultRuntimeResourceReadme())
+	var gotReadme runtimeResourceReadme
+	_ = json.Unmarshal(top["_readme"], &gotReadme)
+	docChanged := !reflect.DeepEqual(gotReadme, defaultRuntimeResourceReadme())
+	top["_readme"] = readmeRaw
 
-	if changed {
+	if changed || docChanged {
 		out, merr := json.MarshalIndent(top, "", "  ")
 		if merr != nil {
 			report.Err = merr
@@ -538,7 +837,9 @@ func loadRuntimeResourcesAt(path string) (runtimeResourcesSnapshot, runtimeResou
 			report.Err = werr
 			return snapshot, report
 		}
-		report.Rewritten = true
+		if changed {
+			report.Rewritten = true
+		}
 	}
 	report.Customized = !reflect.DeepEqual(snapshot, defaultRuntimeResourcesSnapshot())
 	return snapshot, report
@@ -644,6 +945,8 @@ func writeRuntimeResourcesAtomic(path string, raw []byte) error {
 type runtimeURLPolicy struct {
 	Max                    int
 	AllowLegacyIPAPIHTTP   bool
+	AllowGstaticProbeHTTP  bool
+	RequireIPv6LiteralHost bool
 	RequireBytePlaceholder bool
 }
 
@@ -692,6 +995,50 @@ func normalizeRuntimeSourcesSection(top map[string]json.RawMessage) (runtimeSour
 	if fallbackChanged {
 		repairs = append(repairs, reasons...)
 	}
+	openvpnProbe, openvpnProbeChanged, reasons := normalizeRuntimeURLStringField(fields, "openvpn_probe_url", def.OpenVPNProbeURL, runtimeURLPolicy{AllowGstaticProbeHTTP: true})
+	if openvpnProbeChanged {
+		repairs = append(repairs, reasons...)
+	}
+	latencyProbe, latencyProbeChanged, reasons := normalizeRuntimeURLStringField(fields, "latency_probe_url", def.LatencyProbeURL, runtimeURLPolicy{})
+	if latencyProbeChanged {
+		repairs = append(repairs, reasons...)
+	}
+	coreLatency, coreLatencyChanged, reasons := normalizeRuntimeURLStringField(fields, "core_latency_probe_url", def.CoreLatencyProbeURL, runtimeURLPolicy{AllowGstaticProbeHTTP: true})
+	if coreLatencyChanged {
+		repairs = append(repairs, reasons...)
+	}
+	dnsProbe, dnsProbeChanged, reasons := normalizeRuntimeURLStringField(fields, "dns_probe_url", def.DNSProbeURL, runtimeURLPolicy{})
+	if dnsProbeChanged {
+		repairs = append(repairs, reasons...)
+	}
+	ipv6Trace, ipv6TraceChanged, reasons := normalizeRuntimeURLStringField(fields, "ipv6_trace_probe_url", def.IPv6TraceProbeURL, runtimeURLPolicy{RequireIPv6LiteralHost: true})
+	if ipv6TraceChanged {
+		repairs = append(repairs, reasons...)
+	}
+	ipv6Fallback, ipv6FallbackChanged, reasons := normalizeRuntimeURLStringField(fields, "ipv6_fallback_probe_url", def.IPv6FallbackProbeURL, runtimeURLPolicy{})
+	if ipv6FallbackChanged {
+		repairs = append(repairs, reasons...)
+	}
+	warpReg, warpRegChanged, reasons := normalizeRuntimeTrustedRegistrationURLField(fields, "warp_registration_url", def.WarpRegistrationURL)
+	if warpRegChanged {
+		repairs = append(repairs, reasons...)
+	}
+	masqueReg, masqueRegChanged, reasons := normalizeRuntimeTrustedRegistrationURLField(fields, "masque_registration_url", def.MasqueRegistrationURL)
+	if masqueRegChanged {
+		repairs = append(repairs, reasons...)
+	}
+	masqueConnect, masqueConnectChanged, reasons := normalizeRuntimeMasqueConnectURI(fields, "masque_connect_uri", def.MasqueConnectURI)
+	if masqueConnectChanged {
+		repairs = append(repairs, reasons...)
+	}
+	geoOrder, geoOrderChanged, reasons := normalizeRuntimeGeoDataSourceOrder(fields, "geo_data_source_order", def.GeoDataSourceOrder)
+	if geoOrderChanged {
+		repairs = append(repairs, reasons...)
+	}
+	dnsResolvers, dnsChanged, reasons := normalizeRuntimeDNSResolverSection(fields, "dns_resolvers", def.DNSResolvers)
+	if dnsChanged {
+		repairs = append(repairs, reasons...)
+	}
 	fields["vpngate_api_url"] = mustMarshalRuntimeValue(api)
 	fields["vpngate_pool_urls"] = mustMarshalRuntimeValue(pool)
 	fields["ip_api_batch_url"] = mustMarshalRuntimeValue(ipAPI)
@@ -699,7 +1046,20 @@ func normalizeRuntimeSourcesSection(top map[string]json.RawMessage) (runtimeSour
 	fields["data_plane_urls"] = mustMarshalRuntimeValue(dataPlane)
 	fields["throughput_primary_url"] = mustMarshalRuntimeValue(primary)
 	fields["throughput_fallback_urls"] = mustMarshalRuntimeValue(fallback)
-	if sectionChanged || apiChanged || poolChanged || ipAPIChanged || ipWhoChanged || dataPlaneChanged || primaryChanged || fallbackChanged {
+	fields["openvpn_probe_url"] = mustMarshalRuntimeValue(openvpnProbe)
+	fields["latency_probe_url"] = mustMarshalRuntimeValue(latencyProbe)
+	fields["core_latency_probe_url"] = mustMarshalRuntimeValue(coreLatency)
+	fields["dns_probe_url"] = mustMarshalRuntimeValue(dnsProbe)
+	fields["ipv6_trace_probe_url"] = mustMarshalRuntimeValue(ipv6Trace)
+	fields["ipv6_fallback_probe_url"] = mustMarshalRuntimeValue(ipv6Fallback)
+	fields["warp_registration_url"] = mustMarshalRuntimeValue(warpReg)
+	fields["masque_registration_url"] = mustMarshalRuntimeValue(masqueReg)
+	fields["masque_connect_uri"] = mustMarshalRuntimeValue(masqueConnect)
+	fields["geo_data_source_order"] = mustMarshalRuntimeValue(geoOrder)
+	// normalizeRuntimeDNSResolverSection 已把校验后的嵌套对象写回 fields。
+	if sectionChanged || apiChanged || poolChanged || ipAPIChanged || ipWhoChanged || dataPlaneChanged || primaryChanged || fallbackChanged ||
+		openvpnProbeChanged || latencyProbeChanged || coreLatencyChanged || dnsProbeChanged || ipv6TraceChanged || ipv6FallbackChanged ||
+		warpRegChanged || masqueRegChanged || masqueConnectChanged || geoOrderChanged || dnsChanged {
 		sectionChanged = true
 	}
 	// 把处理后的 sources map 写回顶层；调用方统一序列化。
@@ -712,6 +1072,17 @@ func normalizeRuntimeSourcesSection(top map[string]json.RawMessage) (runtimeSour
 		DataPlaneURLs:          dataPlane,
 		ThroughputPrimaryURL:   primary,
 		ThroughputFallbackURLs: fallback,
+		OpenVPNProbeURL:        openvpnProbe,
+		LatencyProbeURL:        latencyProbe,
+		CoreLatencyProbeURL:    coreLatency,
+		DNSProbeURL:            dnsProbe,
+		IPv6TraceProbeURL:      ipv6Trace,
+		IPv6FallbackProbeURL:   ipv6Fallback,
+		WarpRegistrationURL:    warpReg,
+		MasqueRegistrationURL:  masqueReg,
+		MasqueConnectURI:       masqueConnect,
+		GeoDataSourceOrder:     geoOrder,
+		DNSResolvers:           dnsResolvers,
 	}, repairs, sectionChanged
 }
 
@@ -747,18 +1118,50 @@ func normalizeRuntimeNetworkSection(top map[string]json.RawMessage) (runtimeNetw
 	if masqueChanged {
 		repairs = append(repairs, reasons...)
 	}
+	ipv6Seed, ipv6SeedChanged, reasons := normalizeRuntimeIPv6EndpointField(fields, "ipv6_scan_seed", def.IPv6ScanSeed)
+	if ipv6SeedChanged {
+		repairs = append(repairs, reasons...)
+	}
 	fields["warp_primary_ports"] = mustMarshalRuntimeValue(primary)
 	fields["warp_extended_ports"] = mustMarshalRuntimeValue(extended)
 	fields["masque_ports"] = mustMarshalRuntimeValue(masque)
+	fields["ipv6_scan_seed"] = mustMarshalRuntimeValue(ipv6Seed)
 	top["network"] = mustMarshalRuntimeValue(fields)
-	if sectionChanged || primaryChanged || extendedChanged || masqueChanged {
+	if sectionChanged || primaryChanged || extendedChanged || masqueChanged || ipv6SeedChanged {
 		sectionChanged = true
 	}
 	return runtimeNetworkResources{
 		WarpPrimaryPorts:  primary,
 		WarpExtendedPorts: extended,
 		MasquePorts:       masque,
+		IPv6ScanSeed:      ipv6Seed,
 	}, repairs, sectionChanged
+}
+
+func normalizeRuntimeIPv6EndpointField(fields map[string]json.RawMessage, key, defaultValue string) (string, bool, []string) {
+	raw, ok := fields[key]
+	if !ok {
+		return defaultValue, true, []string{key + ": 字段缺失"}
+	}
+	var got string
+	if err := json.Unmarshal(raw, &got); err != nil {
+		return defaultValue, true, []string{key + ": 类型不是字符串"}
+	}
+	got = strings.TrimSpace(got)
+	host, portText, err := net.SplitHostPort(got)
+	if err != nil {
+		return defaultValue, true, []string{key + ": 必须是带端口的 IPv6 字面量"}
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil || !addr.Is6() || addr.Zone() != "" {
+		return defaultValue, true, []string{key + ": 主机不是无 zone 的 IPv6 字面量"}
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
+		return defaultValue, true, []string{key + ": 端口必须是 1..65535"}
+	}
+	clean := net.JoinHostPort(addr.String(), strconv.Itoa(port))
+	return clean, clean != got, []string{key + ": 已规范化为标准 IPv6 endpoint"}
 }
 
 func normalizeRuntimePortListField(fields map[string]json.RawMessage, key string, defaults []int, policy runtimePortPolicy) ([]int, bool, []string) {
@@ -960,13 +1363,282 @@ func normalizeRuntimeTunablesSection(top map[string]json.RawMessage) (runtimeTun
 	vg["cloud_timeout_seconds"] = mustMarshalRuntimeValue(vgOut.CloudTimeoutSeconds)
 	vg["cloud_max_age_seconds"] = mustMarshalRuntimeValue(vgOut.CloudMaxAgeSeconds)
 	tunables["vpngate"] = mustMarshalRuntimeValue(vg)
+	ovOut, ovRepairs, ovChanged := normalizeRuntimeOpenVPNConnectSection(tunables)
+	if ovChanged {
+		changed = true
+	}
+	repairs = append(repairs, ovRepairs...)
+	phOut, phRepairs, phChanged := normalizeRuntimePsiphonConnectSection(tunables)
+	if phChanged {
+		changed = true
+	}
+	repairs = append(repairs, phRepairs...)
+	hgOut, hgRepairs, hgChanged := normalizeRuntimeHealthGuardSection(tunables)
+	if hgChanged {
+		changed = true
+	}
+	repairs = append(repairs, hgRepairs...)
+	rkOut, rkRepairs, rkChanged := normalizeRuntimeRankingSection(tunables)
+	if rkChanged {
+		changed = true
+	}
+	repairs = append(repairs, rkRepairs...)
+	sbOut, sbRepairs, sbChanged := normalizeRuntimeSubscriptionSection(tunables)
+	if sbChanged {
+		changed = true
+	}
+	repairs = append(repairs, sbRepairs...)
 	opOut, opRepairs, opChanged := normalizeRuntimeOpenVPNProbeSection(tunables)
 	if opChanged {
 		changed = true
 	}
 	repairs = append(repairs, opRepairs...)
 	top["tunables"] = mustMarshalRuntimeValue(tunables)
-	return runtimeTunablesResources{Warp: out, VPNGate: vgOut, OpenVPNProbe: opOut}, repairs, changed
+	return runtimeTunablesResources{Warp: out, VPNGate: vgOut, OpenVPN: ovOut, Psiphon: phOut, Health: hgOut, Ranking: rkOut, Subscription: sbOut, OpenVPNProbe: opOut}, repairs, changed
+}
+
+func normalizeRuntimeOpenVPNConnectSection(tunables map[string]json.RawMessage) (runtimeOpenVPNConnectTunables, []string, bool) {
+	def := defaultRuntimeOpenVPNConnectTunables()
+	var fields map[string]json.RawMessage
+	changed := false
+	if raw, ok := tunables["openvpn"]; ok {
+		if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+			changed = true
+			fields = map[string]json.RawMessage{}
+		}
+	} else {
+		changed = true
+		fields = map[string]json.RawMessage{}
+	}
+	var repairs []string
+	field := func(key string, defaultValue, minValue, maxValue int64) int64 {
+		v, c, reason := normalizeRuntimeIntField(fields, key, defaultValue, minValue, maxValue)
+		if c {
+			changed = true
+			repairs = append(repairs, reason)
+			return defaultValue
+		}
+		return v
+	}
+	out := runtimeOpenVPNConnectTunables{
+		MaxAttempts:               int(field("max_attempts", int64(def.MaxAttempts), 1, 32)),
+		HandshakeTimeoutSeconds:   int(field("handshake_timeout_seconds", int64(def.HandshakeTimeoutSeconds), 5, 120)),
+		WarmupGraceSeconds:        int(field("warmup_grace_seconds", int64(def.WarmupGraceSeconds), 0, 30)),
+		ProvenWarmupWindowSeconds: int(field("proven_warmup_window_seconds", int64(def.ProvenWarmupWindowSeconds), 1, 180)),
+		SpeedProbeBytes:           int(field("speed_probe_bytes", int64(def.SpeedProbeBytes), 64<<10, 256<<20)),
+		SpeedProbeTimeoutSeconds:  int(field("speed_probe_timeout_seconds", int64(def.SpeedProbeTimeoutSeconds), 5, 120)),
+		MinBps:                    field("min_bps", def.MinBps, 1024, 1<<30),
+		SpeedRetries:              int(field("speed_retries", int64(def.SpeedRetries), 0, 10)),
+	}
+	// “已证明路径”的短窗口必须严格小于完整窗口；矛盾时只重置参与派生的三项。
+	fullWarmupSeconds := out.HandshakeTimeoutSeconds + out.WarmupGraceSeconds
+	if out.ProvenWarmupWindowSeconds >= fullWarmupSeconds {
+		out.HandshakeTimeoutSeconds = def.HandshakeTimeoutSeconds
+		out.WarmupGraceSeconds = def.WarmupGraceSeconds
+		out.ProvenWarmupWindowSeconds = def.ProvenWarmupWindowSeconds
+		changed = true
+		repairs = append(repairs, "openvpn: proven_warmup_window_seconds 不小于完整握手窗口，派生组回落默认值")
+	}
+	fields["max_attempts"] = mustMarshalRuntimeValue(out.MaxAttempts)
+	fields["handshake_timeout_seconds"] = mustMarshalRuntimeValue(out.HandshakeTimeoutSeconds)
+	fields["warmup_grace_seconds"] = mustMarshalRuntimeValue(out.WarmupGraceSeconds)
+	fields["proven_warmup_window_seconds"] = mustMarshalRuntimeValue(out.ProvenWarmupWindowSeconds)
+	fields["speed_probe_bytes"] = mustMarshalRuntimeValue(out.SpeedProbeBytes)
+	fields["speed_probe_timeout_seconds"] = mustMarshalRuntimeValue(out.SpeedProbeTimeoutSeconds)
+	fields["min_bps"] = mustMarshalRuntimeValue(out.MinBps)
+	fields["speed_retries"] = mustMarshalRuntimeValue(out.SpeedRetries)
+	tunables["openvpn"] = mustMarshalRuntimeValue(fields)
+	return out, repairs, changed
+}
+
+func normalizeRuntimePsiphonConnectSection(tunables map[string]json.RawMessage) (runtimePsiphonConnectTunables, []string, bool) {
+	def := defaultRuntimePsiphonConnectTunables()
+	var fields map[string]json.RawMessage
+	changed := false
+	if raw, ok := tunables["psiphon"]; ok {
+		if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+			changed = true
+			fields = map[string]json.RawMessage{}
+		}
+	} else {
+		changed = true
+		fields = map[string]json.RawMessage{}
+	}
+	var repairs []string
+	field := func(key string, defaultValue, minValue, maxValue int64) int64 {
+		v, c, reason := normalizeRuntimeIntField(fields, key, defaultValue, minValue, maxValue)
+		if c {
+			changed = true
+			repairs = append(repairs, reason)
+			return defaultValue
+		}
+		return v
+	}
+	out := runtimePsiphonConnectTunables{
+		TunnelWaitSeconds:        int(field("tunnel_wait_seconds", int64(def.TunnelWaitSeconds), 5, 300)),
+		SocksWaitSeconds:         int(field("socks_wait_seconds", int64(def.SocksWaitSeconds), 1, 60)),
+		UnderlayProbeTimeout:     int(field("underlay_probe_timeout_seconds", int64(def.UnderlayProbeTimeout), 1, 120)),
+		SpeedProbeBytes:          int(field("speed_probe_bytes", int64(def.SpeedProbeBytes), 64<<10, 256<<20)),
+		SpeedProbeTimeoutSeconds: int(field("speed_probe_timeout_seconds", int64(def.SpeedProbeTimeoutSeconds), 5, 120)),
+		MinBps:                   field("min_bps", def.MinBps, 1024, 1<<30),
+		SpeedRetries:             int(field("speed_retries", int64(def.SpeedRetries), 0, 10)),
+	}
+	fields["tunnel_wait_seconds"] = mustMarshalRuntimeValue(out.TunnelWaitSeconds)
+	fields["socks_wait_seconds"] = mustMarshalRuntimeValue(out.SocksWaitSeconds)
+	fields["underlay_probe_timeout_seconds"] = mustMarshalRuntimeValue(out.UnderlayProbeTimeout)
+	fields["speed_probe_bytes"] = mustMarshalRuntimeValue(out.SpeedProbeBytes)
+	fields["speed_probe_timeout_seconds"] = mustMarshalRuntimeValue(out.SpeedProbeTimeoutSeconds)
+	fields["min_bps"] = mustMarshalRuntimeValue(out.MinBps)
+	fields["speed_retries"] = mustMarshalRuntimeValue(out.SpeedRetries)
+	tunables["psiphon"] = mustMarshalRuntimeValue(fields)
+	return out, repairs, changed
+}
+
+func normalizeRuntimeHealthGuardSection(tunables map[string]json.RawMessage) (runtimeHealthGuardTunables, []string, bool) {
+	def := defaultRuntimeHealthGuardTunables()
+	var fields map[string]json.RawMessage
+	changed := false
+	if raw, ok := tunables["health"]; ok {
+		if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+			changed = true
+			fields = map[string]json.RawMessage{}
+		}
+	} else {
+		changed = true
+		fields = map[string]json.RawMessage{}
+	}
+	var repairs []string
+	field := func(key string, defaultValue, minValue, maxValue int64) int64 {
+		v, c, reason := normalizeRuntimeIntField(fields, key, defaultValue, minValue, maxValue)
+		if c {
+			changed = true
+			repairs = append(repairs, reason)
+			return defaultValue
+		}
+		return v
+	}
+	out := runtimeHealthGuardTunables{
+		IntervalSeconds:     int(field("interval_seconds", int64(def.IntervalSeconds), 1, 300)),
+		FailLimit:           int(field("fail_limit", int64(def.FailLimit), 1, 20)),
+		ProbeTimeoutSeconds: int(field("probe_timeout_seconds", int64(def.ProbeTimeoutSeconds), 1, 60)),
+		ProbeBudgetSeconds:  int(field("probe_budget_seconds", int64(def.ProbeBudgetSeconds), 1, 300)),
+	}
+	// 整次探测预算必须至少覆盖一个数据源，否则每轮都会在同一个截止点失败。
+	if out.ProbeBudgetSeconds < out.ProbeTimeoutSeconds {
+		out.ProbeTimeoutSeconds = def.ProbeTimeoutSeconds
+		out.ProbeBudgetSeconds = def.ProbeBudgetSeconds
+		changed = true
+		repairs = append(repairs, "health: probe_budget_seconds 小于 probe_timeout_seconds，探测窗口成对回落默认值")
+	}
+	fields["interval_seconds"] = mustMarshalRuntimeValue(out.IntervalSeconds)
+	fields["fail_limit"] = mustMarshalRuntimeValue(out.FailLimit)
+	fields["probe_timeout_seconds"] = mustMarshalRuntimeValue(out.ProbeTimeoutSeconds)
+	fields["probe_budget_seconds"] = mustMarshalRuntimeValue(out.ProbeBudgetSeconds)
+	tunables["health"] = mustMarshalRuntimeValue(fields)
+	return out, repairs, changed
+}
+
+func normalizeRuntimeRankingSection(tunables map[string]json.RawMessage) (runtimeRankingTunables, []string, bool) {
+	def := defaultRuntimeRankingTunables()
+	var fields map[string]json.RawMessage
+	changed := false
+	if raw, ok := tunables["ranking"]; ok {
+		if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+			changed = true
+			fields = map[string]json.RawMessage{}
+		}
+	} else {
+		changed = true
+		fields = map[string]json.RawMessage{}
+	}
+	var repairs []string
+	field := func(key string, defaultValue, minValue, maxValue int64) int64 {
+		v, c, reason := normalizeRuntimeIntField(fields, key, defaultValue, minValue, maxValue)
+		if c {
+			changed = true
+			repairs = append(repairs, reason)
+			return defaultValue
+		}
+		return v
+	}
+	out := runtimeRankingTunables{
+		EndpointRankProbeCount: int(field("endpoint_rank_probe_count", int64(def.EndpointRankProbeCount), 1, 32)),
+		MasqueRankProbeCount:   int(field("masque_rank_probe_count", int64(def.MasqueRankProbeCount), 1, 32)),
+		RankSegmentMS:          int(field("rank_segment_ms", int64(def.RankSegmentMS), 50, 2000)),
+	}
+	if raw, ok := fields["speed_tier_ratio"]; ok {
+		var got float64
+		if err := json.Unmarshal(raw, &got); err != nil || got <= 1 || got > 10 {
+			changed = true
+			repairs = append(repairs, "speed_tier_ratio: 必须是大于1且不超过10的数值")
+			out.SpeedTierRatio = def.SpeedTierRatio
+		} else {
+			out.SpeedTierRatio = got
+		}
+	} else {
+		changed = true
+		repairs = append(repairs, "speed_tier_ratio: 字段缺失")
+		out.SpeedTierRatio = def.SpeedTierRatio
+	}
+	// MASQUE H3 单 IP 对应更多端口，默认测更多候选；若配置把 MASQUE 数量
+	// 压到普通端点以下，成对恢复默认，防止有意的宽采样被静默破坏。
+	if out.MasqueRankProbeCount < out.EndpointRankProbeCount {
+		out.EndpointRankProbeCount = def.EndpointRankProbeCount
+		out.MasqueRankProbeCount = def.MasqueRankProbeCount
+		changed = true
+		repairs = append(repairs, "ranking: masque_rank_probe_count 小于 endpoint_rank_probe_count，候选数量成对回落默认值")
+	}
+	fields["endpoint_rank_probe_count"] = mustMarshalRuntimeValue(out.EndpointRankProbeCount)
+	fields["masque_rank_probe_count"] = mustMarshalRuntimeValue(out.MasqueRankProbeCount)
+	fields["speed_tier_ratio"] = mustMarshalRuntimeValue(out.SpeedTierRatio)
+	fields["rank_segment_ms"] = mustMarshalRuntimeValue(out.RankSegmentMS)
+	tunables["ranking"] = mustMarshalRuntimeValue(fields)
+	return out, repairs, changed
+}
+
+func normalizeRuntimeSubscriptionSection(tunables map[string]json.RawMessage) (runtimeSubscriptionTunables, []string, bool) {
+	def := defaultRuntimeSubscriptionTunables()
+	var fields map[string]json.RawMessage
+	changed := false
+	if raw, ok := tunables["subscription"]; ok {
+		if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+			changed = true
+			fields = map[string]json.RawMessage{}
+		}
+	} else {
+		changed = true
+		fields = map[string]json.RawMessage{}
+	}
+	var repairs []string
+	field := func(key string, defaultValue, minValue, maxValue int64) int64 {
+		v, c, reason := normalizeRuntimeIntField(fields, key, defaultValue, minValue, maxValue)
+		if c {
+			changed = true
+			repairs = append(repairs, reason)
+			return defaultValue
+		}
+		return v
+	}
+	out := runtimeSubscriptionTunables{
+		FetchTimeoutSeconds: int(field("fetch_timeout_seconds", int64(def.FetchTimeoutSeconds), 1, 120)),
+		TotalTimeoutSeconds: int(field("total_timeout_seconds", int64(def.TotalTimeoutSeconds), 1, 300)),
+		MaxAttempts:         int(field("max_attempts", int64(def.MaxAttempts), 1, 10)),
+		RetryDelayMS:        int(field("retry_delay_ms", int64(def.RetryDelayMS), 0, 10000)),
+		DelayTestTimeoutMS:  int(field("delay_test_timeout_ms", int64(def.DelayTestTimeoutMS), 100, 60000)),
+	}
+	if out.TotalTimeoutSeconds < out.FetchTimeoutSeconds {
+		out.FetchTimeoutSeconds = def.FetchTimeoutSeconds
+		out.TotalTimeoutSeconds = def.TotalTimeoutSeconds
+		changed = true
+		repairs = append(repairs, "subscription: total_timeout_seconds 小于 fetch_timeout_seconds，父/子超时成对回落默认值")
+	}
+	fields["fetch_timeout_seconds"] = mustMarshalRuntimeValue(out.FetchTimeoutSeconds)
+	fields["total_timeout_seconds"] = mustMarshalRuntimeValue(out.TotalTimeoutSeconds)
+	fields["max_attempts"] = mustMarshalRuntimeValue(out.MaxAttempts)
+	fields["retry_delay_ms"] = mustMarshalRuntimeValue(out.RetryDelayMS)
+	fields["delay_test_timeout_ms"] = mustMarshalRuntimeValue(out.DelayTestTimeoutMS)
+	tunables["subscription"] = mustMarshalRuntimeValue(fields)
+	return out, repairs, changed
 }
 
 func normalizeRuntimeOpenVPNProbeSection(tunables map[string]json.RawMessage) (runtimeOpenVPNProbeTunables, []string, bool) {
@@ -1063,6 +1735,231 @@ func normalizeRuntimeOpenVPNProbeSection(tunables map[string]json.RawMessage) (r
 	fields["probe_api_port"] = mustMarshalRuntimeValue(out.ProbeAPIPort)
 	tunables["openvpn_probe"] = mustMarshalRuntimeValue(fields)
 	return out, repairs, changed
+}
+
+func normalizeRuntimeTrustedRegistrationURLField(fields map[string]json.RawMessage, key, defaultValue string) (string, bool, []string) {
+	raw, ok := fields[key]
+	if !ok {
+		return defaultValue, true, []string{key + ": 字段缺失"}
+	}
+	var got string
+	if err := json.Unmarshal(raw, &got); err != nil {
+		return defaultValue, true, []string{key + ": 类型不是字符串"}
+	}
+	clean := strings.TrimSpace(got)
+	u, err := url.Parse(clean)
+	if err != nil || u == nil || u.Scheme != "https" || strings.ToLower(u.Hostname()) != "api.cloudflareclient.com" ||
+		u.Port() != "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || !runtimeRegistrationPathRE.MatchString(u.EscapedPath()) {
+		return defaultValue, true, []string{key + ": 只允许 https://api.cloudflareclient.com/v0aXXXX/reg（四位十六进制版本）"}
+	}
+	canonical := "https://api.cloudflareclient.com" + u.EscapedPath()
+	return canonical, canonical != got, []string{}
+}
+
+func normalizeRuntimeMasqueConnectURI(fields map[string]json.RawMessage, key, defaultValue string) (string, bool, []string) {
+	raw, ok := fields[key]
+	if !ok {
+		return defaultValue, true, []string{key + ": 字段缺失"}
+	}
+	var got string
+	if err := json.Unmarshal(raw, &got); err != nil {
+		return defaultValue, true, []string{key + ": 类型不是字符串"}
+	}
+	clean := strings.TrimSpace(got)
+	u, err := url.Parse(clean)
+	if err != nil || u == nil || u.Scheme != "https" || strings.ToLower(u.Hostname()) != "cloudflareaccess.com" ||
+		u.Port() != "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return defaultValue, true, []string{key + ": 只允许 https://cloudflareaccess.com"}
+	}
+	canonical := "https://cloudflareaccess.com"
+	return canonical, canonical != got, []string{}
+}
+
+func normalizeRuntimeGeoDataSourceOrder(fields map[string]json.RawMessage, key string, defaults []string) ([]string, bool, []string) {
+	raw, ok := fields[key]
+	if !ok {
+		return append([]string(nil), defaults...), true, []string{key + ": 字段缺失"}
+	}
+	var got []string
+	if err := json.Unmarshal(raw, &got); err != nil || len(got) == 0 || len(got) > 5 {
+		return append([]string(nil), defaults...), true, []string{key + ": 必须是1～5项的已批准Geo镜像标签列表"}
+	}
+	allowed := map[string]bool{
+		"jsDelivr": true, "Fastly": true, "ghproxy.net": true, "gh-proxy.com": true, "github.com": true,
+	}
+	seen := map[string]bool{}
+	for _, label := range got {
+		if !allowed[label] || seen[label] {
+			return append([]string(nil), defaults...), true, []string{key + ": 包含未知或重复Geo镜像标签"}
+		}
+		seen[label] = true
+	}
+	return append([]string(nil), got...), false, nil
+}
+
+func normalizeRuntimeDNSResolverSection(fields map[string]json.RawMessage, key string, def runtimeDNSResolverResources) (runtimeDNSResolverResources, bool, []string) {
+	var nested map[string]json.RawMessage
+	changed := false
+	if raw, ok := fields[key]; ok {
+		if err := json.Unmarshal(raw, &nested); err != nil || nested == nil {
+			changed = true
+			nested = map[string]json.RawMessage{}
+		}
+	} else {
+		changed = true
+		nested = map[string]json.RawMessage{}
+	}
+	var repairs []string
+	ipList := func(name string, defaults []string) []string {
+		raw, ok := nested[name]
+		if !ok {
+			changed = true
+			repairs = append(repairs, name+": 字段缺失")
+			return append([]string(nil), defaults...)
+		}
+		var got []string
+		if err := json.Unmarshal(raw, &got); err != nil || len(got) == 0 || len(got) > 16 {
+			changed = true
+			repairs = append(repairs, name+": 必须是1～16项公网IP列表")
+			return append([]string(nil), defaults...)
+		}
+		out := make([]string, 0, len(got))
+		seen := map[string]bool{}
+		bad := false
+		for _, item := range got {
+			addr, err := netip.ParseAddr(strings.TrimSpace(item))
+			if err != nil || !isPublicResolverAddr(addr) || seen[addr.String()] {
+				bad = true
+				break
+			}
+			seen[addr.String()] = true
+			out = append(out, addr.String())
+		}
+		if bad {
+			changed = true
+			repairs = append(repairs, name+": 含非法、非公网或重复IP")
+			return append([]string(nil), defaults...)
+		}
+		return out
+	}
+	urlList := func(name string, defaults []string, family string) []string {
+		raw, ok := nested[name]
+		if !ok {
+			changed = true
+			repairs = append(repairs, name+": 字段缺失")
+			return append([]string(nil), defaults...)
+		}
+		var got []string
+		if err := json.Unmarshal(raw, &got); err != nil || len(got) == 0 || len(got) > 16 {
+			changed = true
+			repairs = append(repairs, name+": 必须是1～16项HTTPS DoH URL")
+			return append([]string(nil), defaults...)
+		}
+		clean, reasons := normalizeRuntimeDoHList(got, family)
+		if len(reasons) > 0 {
+			changed = true
+			repairs = append(repairs, name+": "+strings.Join(reasons, "；"))
+			return append([]string(nil), defaults...)
+		}
+		return clean
+	}
+	domainList := func(name string, defaults []string) []string {
+		raw, ok := nested[name]
+		if !ok {
+			changed = true
+			repairs = append(repairs, name+": 字段缺失")
+			return append([]string(nil), defaults...)
+		}
+		var got []string
+		if err := json.Unmarshal(raw, &got); err != nil || len(got) == 0 || len(got) > 32 {
+			changed = true
+			repairs = append(repairs, name+": 必须是1～32项DNS服务域名")
+			return append([]string(nil), defaults...)
+		}
+		out := make([]string, 0, len(got))
+		seen := map[string]bool{}
+		for _, item := range got {
+			d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(item), "."))
+			if !runtimeDNSDomainRE.MatchString(d) || seen[d] {
+				changed = true
+				repairs = append(repairs, name+": 含非法或重复DNS域名")
+				return append([]string(nil), defaults...)
+			}
+			seen[d] = true
+			out = append(out, d)
+		}
+		return out
+	}
+	out := runtimeDNSResolverResources{
+		DomesticResolverIPs:  ipList("domestic_resolver_ips", def.DomesticResolverIPs),
+		DomesticBootstrapIPs: ipList("domestic_bootstrap_ips", def.DomesticBootstrapIPs),
+		DomesticDoHURLs:      urlList("domestic_doh_urls", def.DomesticDoHURLs, "any"),
+		ForeignDoHIPv4URLs:   urlList("foreign_doh_ipv4_urls", def.ForeignDoHIPv4URLs, "v4"),
+		ForeignDoHIPv6URLs:   urlList("foreign_doh_ipv6_urls", def.ForeignDoHIPv6URLs, "v6"),
+		DomesticDNSDomains:   domainList("domestic_dns_domains", def.DomesticDNSDomains),
+	}
+	nested["domestic_resolver_ips"] = mustMarshalRuntimeValue(out.DomesticResolverIPs)
+	nested["domestic_bootstrap_ips"] = mustMarshalRuntimeValue(out.DomesticBootstrapIPs)
+	nested["domestic_doh_urls"] = mustMarshalRuntimeValue(out.DomesticDoHURLs)
+	nested["foreign_doh_ipv4_urls"] = mustMarshalRuntimeValue(out.ForeignDoHIPv4URLs)
+	nested["foreign_doh_ipv6_urls"] = mustMarshalRuntimeValue(out.ForeignDoHIPv6URLs)
+	nested["domestic_dns_domains"] = mustMarshalRuntimeValue(out.DomesticDNSDomains)
+	fields[key] = mustMarshalRuntimeValue(nested)
+	return out, changed, repairs
+}
+
+func isPublicResolverAddr(addr netip.Addr) bool {
+	if !addr.IsValid() || !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLoopback() ||
+		addr.IsLinkLocalUnicast() || addr.IsMulticast() || addr.IsUnspecified() {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, prefix := range []netip.Prefix{
+		netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("192.0.0.0/24"),
+		netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("198.18.0.0/15"),
+		netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("203.0.113.0/24"),
+		netip.MustParsePrefix("2001:db8::/32"),
+	} {
+		if prefix.Contains(addr) {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeRuntimeDoHList(in []string, family string) ([]string, []string) {
+	out := make([]string, 0, len(in))
+	seen := map[string]bool{}
+	var reasons []string
+	for i, raw := range in {
+		clean := strings.TrimSpace(raw)
+		u, err := url.Parse(clean)
+		if err != nil || u == nil || u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Hostname() == "" {
+			reasons = append(reasons, fmt.Sprintf("第%d项不是合法HTTPS DoH URL", i+1))
+			continue
+		}
+		host := u.Hostname()
+		addr, addrErr := netip.ParseAddr(host)
+		if addrErr == nil {
+			if !isPublicResolverAddr(addr) || (family == "v4" && !addr.Is4()) || (family == "v6" && !addr.Is6()) {
+				reasons = append(reasons, fmt.Sprintf("第%d项IP非公网或地址族不符", i+1))
+				continue
+			}
+		} else if family == "v4" || family == "v6" {
+			reasons = append(reasons, fmt.Sprintf("第%d项境外DoH必须使用指定地址族的IP字面量", i+1))
+			continue
+		} else if !runtimeDNSDomainRE.MatchString(strings.ToLower(host)) {
+			reasons = append(reasons, fmt.Sprintf("第%d项DoH域名非法", i+1))
+			continue
+		}
+		if seen[clean] {
+			reasons = append(reasons, fmt.Sprintf("第%d项重复", i+1))
+			continue
+		}
+		seen[clean] = true
+		out = append(out, clean)
+	}
+	return out, reasons
 }
 
 func normalizeRuntimeIntField(fields map[string]json.RawMessage, key string, defaultValue, minValue, maxValue int64) (int64, bool, string) {
@@ -1183,9 +2080,16 @@ func normalizeRuntimeURL(raw string, policy runtimeURLPolicy) (string, []string)
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "https" {
-		legacyOK := policy.AllowLegacyIPAPIHTTP && scheme == "http" && host == "ip-api.com"
+		legacyOK := (policy.AllowLegacyIPAPIHTTP && scheme == "http" && host == "ip-api.com") ||
+			(policy.AllowGstaticProbeHTTP && scheme == "http" && host == "www.gstatic.com")
 		if !legacyOK {
 			return "", []string{"必须使用 HTTPS"}
+		}
+	}
+	if policy.RequireIPv6LiteralHost {
+		addr, err := netip.ParseAddr(strings.Trim(u.Hostname(), "[]"))
+		if err != nil || !addr.Is6() || addr.Zone() != "" {
+			return "", []string{"主机必须是 IPv6 字面量"}
 		}
 	}
 	return clean, nil
