@@ -424,6 +424,7 @@ func (u *natUI) diagHeader() string {
 	b.WriteString("data: " + dir + "\r\n")
 	b.WriteString("core: " + core.CoreInDir(cDir) + "\r\n")
 	b.WriteString("core version: " + u.m.coreVersion + "\r\n")
+	b.WriteString("core integrity: " + u.m.coreIntegrity + "\r\n")
 	b.WriteString("settings: " + sp + "\r\n")
 	if st, err := loadState(); err == nil {
 		b.WriteString("state: " + st.statusLine() + "\r\n")
