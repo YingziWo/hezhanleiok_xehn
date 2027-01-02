@@ -46,33 +46,46 @@ jobs:
         Write-Host "Built Psiphon sidecar ($([math]::Round((Get-Item 'core\psiphon.exe').Length/1MB,1)) MB)"
 
         # 4. 获取 Psiphon 配置文件 (client.config)
-        # 优先使用已提交到仓库 core\ 目录下的现成配置；若不存在，则尝试从当前仓库 Release 提取
-        if (Test-Path "core\client.config") {
-            Write-Host "Using bundled core\client.config from repository"
-        } else {
-            Write-Host "core\client.config not found locally, trying to extract from repository releases..."
+        # 策略：官网最新 APK -> 官方 GitHub 镜像 APK -> 仓库内固定的 core\client.config 兜底
+        $fetchedFromApk = $false
+        $apkUrls = @(
+            ("https://psiphon.ca/PsiphonAndroid.apk"),
+            ("https://raw.githubusercontent.com/Psiphon-Inc/psiphon-downloads/master/Downloads/PsiphonAndroid.apk")
+        )
+        New-Item -ItemType Directory -Force -Path apk_tmp | Out-Null
+
+        foreach ($url in $apkUrls) {
+            if ($fetchedFromApk) { break }
             try {
-                gh release download -R "${{ github.repository }}" -p "*.zip" -D orig_tmp
-                if (Test-Path "orig_tmp\*.zip") {
-                    Expand-Archive -Path "orig_tmp\*.zip" -DestinationPath "orig_tmp\extracted" -Force
-                    $cfg = Get-ChildItem -Path "orig_tmp\extracted" -Recurse -Filter "client.config" | Select-Object -First 1
-                    if ($cfg) {
-                        Copy-Item -Path $cfg.FullName -Destination "core\client.config" -Force
-                        Write-Host "Extracted client.config from release"
-                    }
-                    $srv = Get-ChildItem -Path "orig_tmp\extracted" -Recurse -Filter "server_list.dat" | Select-Object -First 1
-                    if ($srv) {
-                        Copy-Item -Path $srv.FullName -Destination "core\server_list.dat" -Force
-                        Write-Host "Extracted server_list.dat from release"
-                    }
+                Write-Host "Attempting to fetch latest client.config from: $url"
+                $zipFile = "apk_tmp\psiphon.zip"
+                $extractDir = "apk_tmp\extracted"
+                if (Test-Path $zipFile) { Remove-Item $zipFile -Force }
+                if (Test-Path $extractDir) { Remove-Item $extractDir -Recurse -Force }
+
+                Invoke-WebRequest -Uri $url -OutFile $zipFile -TimeoutSec 30 -ErrorAction Stop
+                Expand-Archive -Path $zipFile -DestinationPath $extractDir -Force -ErrorAction Stop
+                $rawCfg = Get-ChildItem -Path $extractDir -Recurse -Filter "psiphon_config" -ErrorAction SilentlyContinue | Select-Object -First 1
+
+                if ($rawCfg -and $rawCfg.Length -gt 100) {
+                    Copy-Item -Path $rawCfg.FullName -Destination "core\client.config" -Force
+                    $fetchedFromApk = $true
+                    Write-Host "Successfully updated core\client.config from latest official APK"
+                } else {
+                    Write-Host "WARNING: psiphon_config not found inside APK from $url"
                 }
             } catch {
-                Write-Host "No usable release archive found."
+                Write-Host "WARNING: Failed to fetch from $url ($($_.Exception.Message))"
             }
         }
 
-        if (-not (Test-Path "core\client.config")) {
-            throw "缺少 core\client.config！请从历史构建产物中提取 client.config 并提交到仓库的 core\ 目录下。"
+        # 最终兜底：若上述在线源均失败，使用仓库中已提交的固定 core\client.config
+        if (-not $fetchedFromApk) {
+            if (Test-Path "core\client.config") {
+                Write-Host "Using fallback bundled core\client.config from repository"
+            } else {
+                throw "致命错误：无法从官方 APK 获取配置，且仓库 core\client.config 兜底文件也不存在！"
+            }
         }
 
     - name: Run pack.ps1
