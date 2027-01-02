@@ -24,8 +24,6 @@ import (
 )
 
 const (
-	regBaseURL      = "https://api.cloudflareclient.com/v0a4005/reg"
-	apiReachURL     = "https://api.cloudflareclient.com/"
 	apiHost         = "api.cloudflareclient.com"
 	cfClientVersion = "a-6.11-2223"
 	cfUserAgent     = "okhttp/3.12.1"
@@ -35,6 +33,13 @@ const (
 	registerTimeout = 15 * time.Second
 	relayTimeout    = 45 * time.Second
 	regTunnelMSS    = 1200
+)
+
+var (
+	// 注册 API 版本路径由受信运行时资源有限覆盖；主机、HTTPS和路径格式
+	// 在加载阶段严格校验。可达性根地址从已验证的注册 URL 同源派生。
+	regBaseURL  = "https://api.cloudflareclient.com/v0a4005/reg"
+	apiReachURL = "https://api.cloudflareclient.com/"
 )
 
 type account struct {
@@ -276,7 +281,14 @@ func doJSONAs(ctx context.Context, client *http.Client, method, urlStr, token, u
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 
-	resp, err := client.Do(req)
+	// 注册请求携带新生成的公钥、后续 PATCH 还携带设备令牌，绝不能跟随
+	// 跨主机甚至同主机重定向而把凭据转发到另一个目标。3xx 交给状态码
+	// 错误路径明确失败。
+	safeClient := *client
+	safeClient.CheckRedirect = func(next *http.Request, _ []*http.Request) error {
+		return fmt.Errorf("注册请求拒绝重定向到 %s", next.URL.Redacted())
+	}
+	resp, err := safeClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
