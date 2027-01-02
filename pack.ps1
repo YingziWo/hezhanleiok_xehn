@@ -138,9 +138,17 @@ if (-not $SkipBuild) {
         Pop-Location; throw "rsrc_windows_amd64.syso missing AND goversioninfo.exe not installed - run: go install github.com/josephspurrier/goversioninfo/cmd/goversioninfo@v1.7.0"
     }
 
+    # 把实际将打入便携包的核心 SHA-256 注入主程序，启动时可完全离线核对
+    # 本地核心；没有可用核心文件时不伪造基线，界面会明确显示未配置。
+    $coreHashLdflag = ''
+    $baselineCore = if ($MihomoPath) { $MihomoPath } else { Join-Path $here 'core\mihomo.exe' }
+    if (Test-Path -LiteralPath $baselineCore -PathType Leaf) {
+        $coreSHA = (Get-FileHash -LiteralPath $baselineCore -Algorithm SHA256).Hash
+        $coreHashLdflag = "-X main.bundledCoreSHA256=$coreSHA"
+    }
     # 保留 Go 默认符号与调试信息，不再用 -s -w 把可执行文件压成无法审计的
     # 无符号映像；稳定版本与 -trimpath 仍保证同一提交可复现。
-    go build -trimpath -ldflags "-H windowsgui -X main.version=$Version -X main.windowsGUIBuild=1 -X main.buildStamp=$stamp" -o $bin .
+    go build -trimpath -ldflags "-H windowsgui -X main.version=$Version -X main.windowsGUIBuild=1 -X main.buildStamp=$stamp $coreHashLdflag" -o $bin .
     if ($LASTEXITCODE -ne 0) { Pop-Location; throw "single windowsgui build failed" }
 
     if ($SignPfxPath) {
