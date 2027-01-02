@@ -18,9 +18,6 @@ const (
 	// single stream under-fills a fat tunnel (one loss halves its window); four
 	// ride out loss the way a browser's parallel fetches do.
 	rankStreams = 4
-	// rankSeg is the segment width. 500ms is short enough to localise a stall
-	// and long enough that timer jitter is noise.
-	rankSeg = 500 * time.Millisecond
 	// rankWarmup is the prefix discarded before sampling begins.
 	rankWarmup = 1 * time.Second
 	// rankWindow is how long steady-state sampling runs after warmup. Kept short
@@ -28,6 +25,10 @@ const (
 	// full speedtest budget.
 	rankWindow = 2 * time.Second
 )
+
+// 排名测速的稳态分段宽度由 tunables.ranking 覆盖，默认500ms：足以定位
+// 局部停顿，又不会把计时抖动放大；采样仍需覆盖固定预热与2秒稳态窗口。
+var rankSeg = 500 * time.Millisecond
 
 // The connect-time caliber. Same shape as the ranking one above — drop the
 // warmup prefix, bucket into fixed segments, take the median — but on a shorter
