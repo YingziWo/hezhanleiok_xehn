@@ -49,7 +49,7 @@ type geoSource struct {
 
 const geoDataReleaseRef = "release"
 
-var geoDataSources = []geoSource{
+var defaultGeoDataSources = []geoSource{
 	// Pure CDN, no github.com in the request path. Verified: geosite.dat
 	// (4.4 MB) and geoip.metadb (8.5 MB) both 200 in ~1s.
 	{"jsDelivr", func(a string) string {
@@ -69,6 +69,46 @@ var geoDataSources = []geoSource{
 	{"github.com", func(a string) string {
 		return geoDataPath + a
 	}},
+}
+
+// geoDataSources 是启动时按受信运行时资源配置选出的有序子集。默认顺序与
+// 旧版本完全一致；外部配置只能选择代码已知来源，不能注入新主机或新模板。
+var geoDataSources = append([]geoSource(nil), defaultGeoDataSources...)
+
+// SetGeoDataSourceOrder 按标签选择、停用并重排已批准的 Geo 下载镜像。
+// 任何未知、重复或空列表都拒绝，保持上一次有效配置不变。
+func SetGeoDataSourceOrder(labels []string) error {
+	if len(labels) == 0 {
+		return fmt.Errorf("geo data source order is empty")
+	}
+	known := make(map[string]geoSource, len(defaultGeoDataSources))
+	for _, src := range defaultGeoDataSources {
+		known[src.Label] = src
+	}
+	seen := make(map[string]bool, len(labels))
+	next := make([]geoSource, 0, len(labels))
+	for _, label := range labels {
+		src, ok := known[label]
+		if !ok {
+			return fmt.Errorf("unknown geo data source %q", label)
+		}
+		if seen[label] {
+			return fmt.Errorf("duplicate geo data source %q", label)
+		}
+		seen[label] = true
+		next = append(next, src)
+	}
+	geoDataSources = next
+	return nil
+}
+
+// GeoDataSourceLabels 返回当前有效的 Geo 镜像顺序，供启动验证与测试使用。
+func GeoDataSourceLabels() []string {
+	out := make([]string, 0, len(geoDataSources))
+	for _, src := range geoDataSources {
+		out = append(out, src.Label)
+	}
+	return out
 }
 
 // geoSourceURL renders one source's URL for an asset.
