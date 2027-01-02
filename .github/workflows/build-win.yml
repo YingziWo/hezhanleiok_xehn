@@ -28,7 +28,7 @@ jobs:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
         # 1. 安装固定版本资源工具（嵌入图标、manifest 与版本信息）
-        go install github.com/josephspurrier/goversioninfo/cmd/goversioninfo@v1.7.0
+        go install https://github.com
 
         # 2. 下载 mihomo 核心及国内分流规则库
         New-Item -ItemType Directory -Force -Path core | Out-Null
@@ -40,48 +40,39 @@ jobs:
         gh release download -R MetaCubeX/meta-rules-dat -p "geosite.dat" -D core
         gh release download -R MetaCubeX/meta-rules-dat -p "geoip.metadb" -D core
 
-        # 3. 在独立 Go 模块中从固定源码构建 Psiphon sidecar。
-        # 主程序与 Psiphon 使用不同 qpack 版本，不能合并在同一个 go.mod 中；
-        # 这里保留真实进程边界，并避免继续分发来源提交不明确的官方二进制仓库快照。
-        $env:GOPROXY = "https://proxy.golang.org,direct"
+        # 3. 在独立 Go 模块中从固定源码构建 Psiphon sidecar
+        $env:GOPROXY = "https://golang.org,direct"
         .\build-psiphon-sidecar.ps1 -OutputPath "core\psiphon.exe"
         Write-Host "Built Psiphon sidecar ($([math]::Round((Get-Item 'core\psiphon.exe').Length/1MB,1)) MB)"
 
-        # 4. 全自动获取官方 client.config（零人工干预）
-        # 优先尝试从原作者仓库的 Release 包中提取原装 client.config 和 server_list.dat
-        try {
-            gh release download -R hezhanleiok/xehn -p "*.zip" -D orig_tmp
-            if (Test-Path "orig_tmp\*.zip") {
-                Expand-Archive -Path "orig_tmp\*.zip" -DestinationPath "orig_tmp\extracted" -Force
-                $cfg = Get-ChildItem -Path "orig_tmp\extracted" -Recurse -Filter "client.config" | Select-Object -First 1
-                if ($cfg) {
-                    Copy-Item -Path $cfg.FullName -Destination "core\client.config" -Force
-                    Write-Host "Extracted client.config from original release"
+        # 4. 获取 Psiphon 配置文件 (client.config)
+        # 优先使用已提交到仓库 core\ 目录下的现成配置；若不存在，则尝试从当前仓库 Release 提取
+        if (Test-Path "core\client.config") {
+            Write-Host "Using bundled core\client.config from repository"
+        } else {
+            Write-Host "core\client.config not found locally, trying to extract from repository releases..."
+            try {
+                gh release download -R "${{ github.repository }}" -p "*.zip" -D orig_tmp
+                if (Test-Path "orig_tmp\*.zip") {
+                    Expand-Archive -Path "orig_tmp\*.zip" -DestinationPath "orig_tmp\extracted" -Force
+                    $cfg = Get-ChildItem -Path "orig_tmp\extracted" -Recurse -Filter "client.config" | Select-Object -First 1
+                    if ($cfg) {
+                        Copy-Item -Path $cfg.FullName -Destination "core\client.config" -Force
+                        Write-Host "Extracted client.config from release"
+                    }
+                    $srv = Get-ChildItem -Path "orig_tmp\extracted" -Recurse -Filter "server_list.dat" | Select-Object -First 1
+                    if ($srv) {
+                        Copy-Item -Path $srv.FullName -Destination "core\server_list.dat" -Force
+                        Write-Host "Extracted server_list.dat from release"
+                    }
                 }
-                $srv = Get-ChildItem -Path "orig_tmp\extracted" -Recurse -Filter "server_list.dat" | Select-Object -First 1
-                if ($srv) {
-                    Copy-Item -Path $srv.FullName -Destination "core\server_list.dat" -Force
-                    Write-Host "Extracted server_list.dat from original release"
-                }
+            } catch {
+                Write-Host "No usable release archive found."
             }
-        } catch {
-            Write-Host "Original release not found, switching to sparse-checkout fallback..."
         }
 
-        # 兜底方案：使用 git sparse-checkout 仅拉取赛风官方客户端仓库里的单个配置文件（秒级完成，不下载多余源码）
         if (-not (Test-Path "core\client.config")) {
-            $androidRepo = "https://github" + ".com/Psiphon-Inc/psiphon-android.git"
-            git clone --depth 1 --filter=blob:none --sparse $androidRepo psi_cfg_tmp
-            Push-Location psi_cfg_tmp
-            git sparse-checkout set app/src/main/res/raw
-            Pop-Location
-            $rawCfg = Get-ChildItem -Path "psi_cfg_tmp" -Recurse -Filter "psiphon_config" | Select-Object -First 1
-            if ($rawCfg) {
-                Copy-Item -Path $rawCfg.FullName -Destination "core\client.config" -Force
-                Write-Host "Fetched official client.config via sparse-checkout"
-            } else {
-                throw "Failed to obtain official client.config!"
-            }
+            throw "缺少 core\client.config！请从历史构建产物中提取 client.config 并提交到仓库的 core\ 目录下。"
         }
 
     - name: Run pack.ps1
