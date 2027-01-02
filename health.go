@@ -35,17 +35,18 @@ import (
 // ---------------------------------------------------------------------------
 
 const (
-	// healthInterval spaces the checks: shorter than a page load, long enough
-	// that an idle session costs nothing measurable.
-	healthInterval = 10 * time.Second
-	// healthFailLimit consecutive failures before the endpoint counts as dead.
-	// One failure can be a busy core or a transient timeout; several spread
-	// over half a minute cannot.
-	healthFailLimit = 3
 	// healthOwnerFile holds the pid of whoever currently owns this session's
 	// health check and repair. Exactly one owner at a time, enforced by O_EXCL
 	// and confirmed by whether that pid still runs - see claimHealthOwner.
 	healthOwnerFile = "health-owner"
+)
+
+var (
+	// 独立守护的轮询间隔与连续失败阈值由 tunables.health 覆盖。默认每10秒
+	// 探活一次，连续3次失败才修复：单次失败可能只是内核忙或瞬时超时，
+	// 分散在半分钟内的多次失败才足以判死当前出口。
+	healthInterval  = 10 * time.Second
+	healthFailLimit = 3
 )
 
 // ---------------------------------------------------------------------------
