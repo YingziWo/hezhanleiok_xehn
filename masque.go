@@ -32,8 +32,10 @@ import (
 // Values the official client uses, copied from Diniboy1123/usque (internal/, so
 // not importable). The SNI never matches the endpoint address, which is why
 // usque pins the peer's public key instead of verifying the certificate.
+// MASQUE CONNECT-IP URI 由受控运行时资源覆盖，加载阶段只允许官方 HTTPS 根。
+var masqueConnectURI = "https://cloudflareaccess.com"
+
 const (
-	masqueConnectURI = "https://cloudflareaccess.com"
 	masqueDefaultSNI = "consumer-masque.cloudflareclient.com"
 	// Keepalive sits below the common NAT idle timeout (30-120s) with room to
 	// spare: 20s is the value Cloudflare's own client converges on, and it is
@@ -160,8 +162,9 @@ var masqueSNI = masqueDefaultSNI
 // client does, PATCH /reg/{id} swaps its key for an ECDSA one and switches the
 // tunnel type. Done through warpscout's own doJSON rather than usque's api
 // package so -proxy, -interface and the tunnel fallback keep working.
+var masqueRegURL = "https://api.cloudflareclient.com/v0a4471/reg"
+
 const (
-	masqueRegURL           = "https://api.cloudflareclient.com/v0a4471/reg"
 	masqueClientVersion    = "a-6.35-4471"
 	masqueUserAgent        = "WARP for Android"
 	masqueKeyType          = "secp256r1"
