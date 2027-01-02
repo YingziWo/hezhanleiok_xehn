@@ -969,7 +969,7 @@ func renderClientConfig(opts options, ce cachedEndpoint, run protoRun) ([]byte, 
 		return []byte(b.String()), nil
 	}
 	fmt.Fprintf(&b, "  - name: WARP\n    type: select\n    proxies:\n      - %s\n      - DIRECT\n", egressName)
-	autoGroup := "  - name: auto\n    type: url-test\n    url: http://www.gstatic.com/generate_204\n    interval: 300\n    tolerance: 50\n"
+	autoGroup := fmt.Sprintf("  - name: auto\n    type: url-test\n    url: %s\n    interval: 300\n    tolerance: 50\n", coreLatencyProbeURL)
 	if opts.tuningsOK {
 		// Lazy health-check with a bounded probe timeout (S1-4): the group only
 		// tests when used, and a dark member cannot hold the scheduler hostage.
@@ -1498,7 +1498,7 @@ func dnsGuardDoHBlockRules(o options) []string {
 		}
 	}
 	var cidrParts []string
-	for _, ip := range []string{"223.5.5.5", "119.29.29.29", "2400:3200::1", "2402:4e00::"} {
+	for _, ip := range domesticResolverIPs {
 		if explicitTLS[ip] {
 			continue
 		}
@@ -1595,16 +1595,14 @@ func isDomesticDNSDomain(host string) bool {
 // domesticResolvers are the public DNS services inside mainland China. Only
 // these are trusted to answer CN lookups directly; everything else keeps
 // following the tunnel so foreign answers stay unpoisoned.
+var domesticResolverIPs = []string{
+	"223.5.5.5", "223.6.6.6", "119.29.29.29", "182.254.116.116",
+	"114.114.114.114", "114.114.115.115", "180.76.76.76", "2400:3200::1", "2400:3200:baba::1", "2402:4e00::",
+}
+
 var domesticResolvers = map[string]bool{
-	"223.5.5.5":         true,
-	"223.6.6.6":         true,
-	"119.29.29.29":      true,
-	"182.254.116.116":   true,
-	"114.114.114.114":   true,
-	"114.114.115.115":   true,
-	"180.76.76.76":      true,
-	"2400:3200::1":      true,
-	"2400:3200:baba::1": true,
+	"223.5.5.5": true, "223.6.6.6": true, "119.29.29.29": true, "182.254.116.116": true,
+	"114.114.114.114": true, "114.114.115.115": true, "180.76.76.76": true, "2400:3200::1": true, "2400:3200:baba::1": true, "2402:4e00::": true,
 }
 
 func isDomesticResolver(s string) bool { return domesticResolvers[s] }
@@ -1662,6 +1660,14 @@ var defaultDomesticDNS = []string{
 // a browsing history — at most it reveals that this client uses AliDNS/DNSPod,
 // and only when the DoH endpoints are given by name rather than by IP.
 var plainDomesticBootstrap = []string{"223.5.5.5", "119.29.29.29"}
+
+var foreignDoHIPv4URLs = []string{
+	"https://8.8.8.8/dns-query", "https://1.1.1.1/dns-query", "https://1.0.0.1/dns-query",
+}
+
+var foreignDoHIPv6URLs = []string{
+	"https://[2606:4700:4700::1111]/dns-query", "https://[2606:4700:4700::1001]/dns-query", "https://[2001:4860:4860::8888]/dns-query",
+}
 
 // domesticDNSList returns every mainland resolver the user configured. Only when
 // nothing was configured at all — so the list in play is our own default — does
@@ -1755,13 +1761,13 @@ func foreignDoHList(o options, egress string) []string {
 		}
 	}
 	if o.ipFamily() == famV6 {
-		add("https://[2606:4700:4700::1111]/dns-query")
-		add("https://[2606:4700:4700::1001]/dns-query")
-		add("https://[2001:4860:4860::8888]/dns-query")
+		for _, u := range foreignDoHIPv6URLs {
+			add(u)
+		}
 	} else {
-		add("https://8.8.8.8/dns-query")
-		add("https://1.1.1.1/dns-query")
-		add("https://1.0.0.1/dns-query")
+		for _, u := range foreignDoHIPv4URLs {
+			add(u)
+		}
 	}
 	return out
 }
@@ -1846,28 +1852,25 @@ func validateGeoOnStart() {
 // 现有测试仍可定向替换该变量来使用本地 httptest 服务。
 var dataPlaneSources = append([]string(nil), defaultRuntimeSourceResources().DataPlaneURLs...)
 
-// probeTimeout bounds one source's round-trip. Deliberately short: with a dead
-// endpoint the attempt hangs for the whole timeout, and a probe that walks
-// three sources is otherwise long enough to look like a stalled connect.
-const probeTimeout = 5 * time.Second
+// 单个数据源的往返上限由 tunables.health 覆盖，默认5秒。值刻意较短：
+// 坏端点会耗满整个窗口，过长会让首次连接验证看起来像卡死；MASQUE 冷启动
+// 不直接使用该默认，而是由 tunables.warp 提供单独更宽窗口。
+var probeTimeout = 5 * time.Second
 
-// probeBudget caps one whole probe regardless of how many sources it walks. A
-// healthy tunnel answers the first source in well under a second, so the budget
-// only ever bites on the failing path - and there it is what decides how soon a
-// torn-down endpoint is noticed: every second of extra per-probe time is a
-// second of "connected" over a browser that loads nothing.
-//
-// It has to be wide enough to actually reach the sources it claims to try.
-// probeBudget was 9s while probeTimeout was 5s, so a probe could only ever
-// attempt two of the four sources: the first burned 5s, the second got the
-// remaining 4s, and the budget was gone. The two that never ran are precisely
-// the two that rescue a filtered egress - cloudflare trace and amazonaws - so a
-// Psiphon exit that blocks ipify looked dead on every single check. Measured on
-// 1.1.51: `数据面探测失败 (3/3): Get "https://api64.ipify.org": context deadline
-// exceeded`, three times in a row, followed by a needless Psiphon restart. Three
-// sources at the full per-source ceiling is the minimum that keeps the promise
-// the source list makes.
-const probeBudget = 3*probeTimeout + time.Second
+// 整轮数据面探测的总预算由 tunables.health 覆盖，默认17秒，等于三个默认
+// 单源窗口加1秒。它必须覆盖至少一个完整单源窗口；自愈若发现预算小于
+// probe_timeout_seconds，会把两者成对恢复默认，避免每轮在同一个截止点
+// 提前取消所有数据源。该预算服务健康守护和首次连接的稳态探测；MASQUE
+// 冷启动仍使用 tunables.warp 中更宽的独立窗口。
+var probeBudget = 17 * time.Second
+
+var (
+	// DNS 与 IPv6 出口真实探测地址由运行时 sources 覆盖。默认值与既有
+	// HTTPS 请求保持一致；IPv6 两项在自愈阶段还会校验主机是否为 IPv6 字面量。
+	dnsTunnelProbeURL    = "https://dns.google/resolve?name=cloudflare.com&type=A"
+	ipv6TraceProbeURL    = "https://[2606:4700:4700::1111]/cdn-cgi/trace"
+	ipv6FallbackProbeURL = "https://api6.ipify.org"
+)
 
 // fetchExitProbe queries the live tunnel's exit metadata (IP, colo, country)
 // through the local mixed port, so status reflects the running connection.
@@ -2080,8 +2083,7 @@ func probeDNSTunnel(mixedPort int) error {
 	client := exitProbeClient(mixedPort)
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		"https://dns.google/resolve?name=cloudflare.com&type=A", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dnsTunnelProbeURL, nil)
 	if err != nil {
 		return err
 	}
@@ -2136,7 +2138,7 @@ func v6ProbeClient(mixedPort int) *http.Client {
 func fetchV6State(mixedPort int) (clientState, error) {
 	client := v6ProbeClient(mixedPort)
 	var lastErr error
-	if resp, err := client.Get("https://[2606:4700:4700::1111]/cdn-cgi/trace"); err == nil {
+	if resp, err := client.Get(ipv6TraceProbeURL); err == nil {
 		body := make([]byte, 4096)
 		n, _ := resp.Body.Read(body)
 		resp.Body.Close()
@@ -2156,7 +2158,7 @@ func fetchV6State(mixedPort int) (clientState, error) {
 	} else {
 		lastErr = err
 	}
-	if resp, err := client.Get("https://api6.ipify.org"); err == nil {
+	if resp, err := client.Get(ipv6FallbackProbeURL); err == nil {
 		body := make([]byte, 256)
 		n, _ := resp.Body.Read(body)
 		resp.Body.Close()
@@ -2401,16 +2403,6 @@ const (
 // behind a slow Psiphon server is still unusably slow for browsing. Below this
 // floor one bounded restart buys another draw; slow-but-working is kept, never
 // failed, because slow beats nothing.
-const (
-	// A request cap, not a target: the read ends on the steady-state window,
-	// so a fast Psiphon server is measured instead of being cut off mid-slow-
-	// start at 3 MB.
-	psiphonSpeedProbeBytes   = connectCapBytes
-	psiphonSpeedProbeTimeout = 10 * time.Second
-	psiphonMinBps            = 150 * 1024
-	psiphonSpeedRetries      = 1
-)
-
 var throughputPrimaryFmt = defaultRuntimeSourceResources().ThroughputPrimaryURL
 
 var throughputFallbackURLs = append([]string(nil), defaultRuntimeSourceResources().ThroughputFallbackURLs...)
