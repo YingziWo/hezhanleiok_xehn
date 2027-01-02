@@ -23,18 +23,18 @@ import (
 // the user's config.yaml.
 
 const (
-	// gstatic's generate_204 is what every Clash client tests against, so the
-	// number here is comparable with the one Mihomo Party shows.
-	subDelayTestURL  = "https://www.gstatic.com/generate_204"
 	subDelayWorkers  = 16
 	subDelayCoreWait = 20 * time.Second
-	// subDelayTimeoutMS is the per-proxy ceiling the core applies. Clash
-	// clients use 5000ms; keeping the same value is what makes the numbers
-	// comparable with them.
-	subDelayTimeoutMS = 5000
 	// probeGroupName is the select group the throwaway core exposes; the group
 	// delay API tests every proxy in it in one call.
 	probeGroupName = "PROBE"
+)
+
+var (
+	// 订阅节点延迟目标与单节点上限由运行时资源覆盖。默认 HTTPS gstatic
+	// generate_204 与 Mihomo Party 等 Clash 客户端一致，5000ms保持数值可比。
+	subDelayTestURL   = "https://www.gstatic.com/generate_204"
+	subDelayTimeoutMS = 5000
 )
 
 func freeTCPPort() (int, error) {
