@@ -70,7 +70,7 @@ jobs:
 
         # 兜底方案：使用 git sparse-checkout 仅拉取赛风官方客户端仓库里的单个配置文件（秒级完成，不下载多余源码）
         if (-not (Test-Path "core\client.config")) {
-            $androidRepo = "https://github" + ".com/Psiphon-Labs/psiphon-android.git"
+            $androidRepo = "https://github" + ".com/Psiphon-Inc/psiphon-android.git"
             git clone --depth 1 --filter=blob:none --sparse $androidRepo psi_cfg_tmp
             Push-Location psi_cfg_tmp
             git sparse-checkout set app/src/main/res/raw
