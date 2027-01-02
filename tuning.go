@@ -24,17 +24,17 @@ const (
 	defaultIPStack = "gvisor"
 	defaultWGStack = "mips"
 	defaultCC      = "bbr"
+)
 
-	// endpointRankProbeCount caps how many top ping-ranked candidates the speed
-	// ranking measures, so opting in costs seconds rather than a full speedtest.
-	// MASQUE H3 spans 7 ports per IP, so give it a wider probe budget.
+var (
+	// 速度排序最多实测多少个延迟靠前的候选由 tunables.ranking 覆盖。
+	// 默认普通端点4个，控制一次排序的成本；MASQUE H3 单 IP 对应更多端口，
+	// 默认扩到8个，避免只测最少端口而忽视同一 Anycast 下其它端口。
 	endpointRankProbeCount = 4
 	masqueRankProbeCount   = 8
-
-	// speedTierRatio is how far apart two measured throughputs must be to count
-	// as different tiers. Within a tier, loss and latency decide — a 5% speed
-	// edge must not override a much closer node.
-	speedTierRatio = 1.5
+	// 两个实测吞吐至少相差该倍率才算不同档位；同档内继续由丢包和延迟决定，
+	// 避免只有很小速度优势的节点覆盖明显更近的节点。默认1.5倍。
+	speedTierRatio float64 = 1.5
 )
 
 func normalizeRank(v string) string {
@@ -225,7 +225,7 @@ proxies:
 proxy-groups:
   - name: G
     type: url-test
-    url: http://www.gstatic.com/generate_204
+    url: ` + coreLatencyProbeURL + `
     interval: 300
     tolerance: 50
     lazy: true
