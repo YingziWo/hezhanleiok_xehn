@@ -770,7 +770,7 @@ func (u *natUI) paintAbout(c *walk.Canvas, x, y, w float64) {
 	)
 
 	u.aboutStrip(c, x, card2, w, tr("开源与许可"), [][2]string{
-		{tr("内核"), "mihomo " + orEmpty(u.m.coreVersion, tr("未探测")) + " · " + coreSizeText(u.m.coreSize)},
+		{tr("内核"), "mihomo " + orEmpty(u.m.coreVersion, tr("未探测")) + " · " + coreSizeText(u.m.coreSize) + " · " + orEmpty(u.m.coreIntegrity, tr("待离线校验"))},
 		{tr("内核许可"), "GPL-3.0"},
 		{tr("协议引擎"), "WireGuard / AmneziaWG / MASQUE"},
 		{tr("内核来源"), shortURL(coreRepoURL + "/releases")},
